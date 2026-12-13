@@ -11,6 +11,7 @@
   python3 scripts/run_evals.py --agent codex           # portability
   python3 scripts/run_evals.py --model sonnet --repeat 3
   python3 scripts/run_evals.py --no-mcp                # without the bundled ECMWF MCP server
+  python3 scripts/run_evals.py --self-test             # only the sandbox self-test (CI runs it)
 
 Each case runs in a new empty temp directory. The ECMWF MCP server the plugin bundles is
 configured for every agent the way that agent reads it (--no-mcp removes it). Transcripts +
@@ -460,6 +461,9 @@ RUNNER_SET_ENV = frozenset(
 PROBE_TIMEOUT_S = 60
 PROBE_GH_TIMEOUT_S = 30
 PROBE_CONNECT_TIMEOUT_S = 5
+# The checks the sandbox self-test must report, each ok: a probe that reports fewer, more or
+# other checks is not a pass, for a normal run as for --self-test.
+SANDBOX_CHECKS = ("hidden", "gh", "gh-shim", "hosts", "sealed", "environment")
 # What the fake gh prints when it has no configuration (tests/fakes/fake_gh.py): the shim a case
 # without a gh fake gets.
 ABSENT_GH_MESSAGE = "gh: command not found"
@@ -1690,6 +1694,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         action="store_false",
         help="run without the ECMWF MCP server the plugin bundles",
     )
+    ap.add_argument(
+        "--self-test",
+        action="store_true",
+        help="only build the sandbox and run its self-test (exit 0 = every check ok); no case runs",
+    )
     return ap.parse_args(argv)
 
 
@@ -1702,7 +1711,8 @@ def _failed(x: dict) -> str:
 
 def start_sandbox(folder: Path, environ: Mapping[str, str]) -> Sandbox | None:
     """The sandbox every agent runs in, after its self-test passed; None (with the reason
-    printed) when there is no sandbox, and then no case may run."""
+    printed) when there is no sandbox, and then no case may run. The checks must be exactly
+    SANDBOX_CHECKS, each once and ok, so a probe that stopped reporting one is not a pass."""
     try:
         sandbox = make_sandbox(folder, environ)
     except SandboxError as e:
@@ -1713,7 +1723,8 @@ def start_sandbox(folder: Path, environ: Mapping[str, str]) -> Sandbox | None:
     print(f"sandbox: bubblewrap {sandbox.bwrap}; self-test before the first case:", flush=True)
     for c in checks:
         print(f"  {'ok  ' if c['ok'] else 'FAIL'} {c['name']}: {c['detail']}", flush=True)
-    if not checks or not all(c["ok"] for c in checks):
+    complete = sorted(c["name"] for c in checks) == sorted(SANDBOX_CHECKS)
+    if not checks or not complete or not all(c["ok"] for c in checks):
         print(
             "ERROR refusing to run any case: the sandbox failed its self-test, so an agent "
             "could reach a credential or an issue service",
@@ -1723,12 +1734,28 @@ def start_sandbox(folder: Path, environ: Mapping[str, str]) -> Sandbox | None:
     return sandbox
 
 
+def self_test_only(environ: Mapping[str, str]) -> int:
+    """The sandbox self-test alone: 0 only when the sandbox starts and every check in
+    SANDBOX_CHECKS passed (start_sandbox prints each line)."""
+    folder = Path(tempfile.mkdtemp(prefix="ecmwf-eval-sandbox-"))
+    try:
+        sandbox = start_sandbox(folder, environ)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    if sandbox is None:
+        return 3
+    print(f"self-test passed: {len(SANDBOX_CHECKS)}/{len(SANDBOX_CHECKS)} checks", flush=True)
+    return 0
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--sandbox-probe"]:  # the self-test's probe, run inside the sandbox
         print(json.dumps(probe(json.loads(argv[1]))))
         return 0
     a = parse_args(argv)
+    if a.self_test:
+        return self_test_only(os.environ)
 
     try:
         cases = load_cases(ROOT / "evals" / "cases")

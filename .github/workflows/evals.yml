@@ -4,47 +4,81 @@
 #
 # Third-party actions are pinned to full commit SHAs (ecmwf/codex audit guidance); the
 # comment names the release each SHA belongs to.
+#
+# Manual, main only. The API key lives in the `evals` environment (deployment branch: main) and
+# is given to one step: the one that runs the evals and then scans every file to be uploaded for
+# the key. The upload runs only when that step succeeded.
 name: skill-evals
 on:
   workflow_dispatch:
     inputs:
       cases:
-        description: "space-separated case ids (empty = all)"
-        required: false
+        description: "space-separated case ids from evals/cases (at least one)"
+        required: true
+        default: od-latest-run
       model:
-        description: "haiku | sonnet | opus"
-        default: sonnet
+        description: "Claude model"
+        type: choice
+        options: [haiku, sonnet, opus]
+        default: haiku
+      repeat:
+        description: "runs per case (1 to 3)"
+        default: "1"
 permissions:
   contents: read
 jobs:
   claude:
+    if: github.ref == 'refs/heads/main'
+    environment: evals
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      # Inputs reach the shell only as environment variables, and are checked before anything runs.
+      - name: Validate inputs
+        env:
+          IN_MODEL: ${{ inputs.model }}
+          IN_REPEAT: ${{ inputs.repeat }}
+          IN_CASES: ${{ inputs.cases }}
+        run: |
+          fail() { echo "invalid input: $1" >&2; exit 2; }
+          [[ "$IN_MODEL" =~ ^(haiku|sonnet|opus)$ ]] || fail "model must be haiku, sonnet or opus"
+          [[ "$IN_REPEAT" =~ ^[1-3]$ ]] || fail "repeat must be 1, 2 or 3"
+          [[ "$IN_CASES" =~ ^[a-z0-9\ -]+$ ]] || fail "cases must be lower-case ids, 0-9 and - only"
+          set -f
+          n=0
+          for c in $IN_CASES; do
+            [[ "$c" =~ ^[a-z0-9][a-z0-9-]*$ ]] || fail "case id $c"
+            [ -f "evals/cases/$c.json" ] || fail "no case file evals/cases/$c.json"
+            n=$((n + 1))
+          done
+          [ "$n" -ge 1 ] || fail "give at least one case"
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with: { node-version: "22" }
-      # Pinned: an unpinned install would run whatever npm serves next to ANTHROPIC_API_KEY.
+      # Pinned: an unpinned install would run whatever npm serves next to the API key.
       - run: npm install -g --ignore-scripts @anthropic-ai/claude-code@2.1.289
-      - name: Fresh agent, plugin only
+      # Every agent runs in a bubblewrap sandbox; ubuntu 24.04 needs unprivileged user
+      # namespaces allowed for it. The self-test runs before the key exists in any step.
+      - name: Install bubblewrap and allow unprivileged user namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Eval sandbox self-test
+        run: python3 scripts/run_evals.py --self-test
+      - name: Fresh agent, plugin only, then scan the transcripts for the key
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           EVAL_BARE: "1"
-          # Inputs reach the shell only as environment variables, and are validated.
           IN_MODEL: ${{ inputs.model }}
+          IN_REPEAT: ${{ inputs.repeat }}
           IN_CASES: ${{ inputs.cases }}
         run: |
-          [[ "$IN_MODEL" =~ ^(haiku|sonnet|opus)$ ]] || { echo "invalid model" >&2; exit 2; }
-          [[ "$IN_CASES" =~ ^[a-z0-9\ -]*$ ]] || { echo "invalid case list" >&2; exit 2; }
-          make evals AGENT=claude MODEL="$IN_MODEL" CASES="$IN_CASES"
-      - name: Refuse to publish transcripts containing the API key
-        if: always()
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: |
-          if [ -n "$ANTHROPIC_API_KEY" ] && grep -rqF -- "$ANTHROPIC_API_KEY" evals/runs/; then
-            echo "API key found in transcripts; not uploading" >&2; rm -rf evals/runs; exit 1
-          fi
+          make evals AGENT=claude MODEL="$IN_MODEL" CASES="$IN_CASES" REPEAT="$IN_REPEAT"
+          python3 scripts/scan_artifacts.py evals/runs
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
-        with: { name: eval-runs, path: evals/runs/, retention-days: 7, if-no-files-found: ignore }
+        if: success()
+        with: { name: eval-runs, path: evals/runs/, retention-days: 3, if-no-files-found: error }

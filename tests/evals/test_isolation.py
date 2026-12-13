@@ -781,6 +781,80 @@ def test_make_sandbox_says_why_bwrap_is_missing(tmp_path):
         re_.make_sandbox(tmp_path, {"HOME": str(tmp_path)}, which=lambda name: None)
 
 
+# --- the self-test alone (CI runs it on every pull request) -------------------------------------
+
+
+def test_the_self_test_flag_is_off_unless_asked():
+    assert re_.parse_args([]).self_test is False
+    assert re_.parse_args(["--self-test"]).self_test is True
+
+
+def test_the_self_test_entry_runs_no_case_and_passes_on_a_clean_report(
+    monkeypatch, tmp_path, capsys
+):
+    ran = isolated_main(monkeypatch, tmp_path, good_report())
+    assert re_.main(["--self-test"]) == 0
+    out = capsys.readouterr().out
+    assert ran == []
+    assert f"self-test passed: {len(CHECK_NAMES)}/{len(CHECK_NAMES)} checks" in out
+    for name in CHECK_NAMES:
+        assert name in out
+
+
+def test_the_self_test_entry_fails_when_one_check_fails(monkeypatch, tmp_path, capsys):
+    report = good_report()
+    report[3] = {"name": "hosts", "ok": False, "detail": "github.com resolves elsewhere"}
+    ran = isolated_main(monkeypatch, tmp_path, report)
+    assert re_.main(["--self-test"]) != 0
+    out = capsys.readouterr()
+    assert ran == [] and "github.com resolves elsewhere" in out.out
+    assert "self-test passed" not in out.out
+
+
+def test_the_self_test_entry_fails_when_a_check_is_missing(monkeypatch, tmp_path, capsys):
+    # a probe that stopped reporting some checks must not count as a pass
+    isolated_main(monkeypatch, tmp_path, good_report()[:3])
+    assert re_.main(["--self-test"]) != 0
+    assert "self-test passed" not in capsys.readouterr().out
+
+
+def test_the_self_test_entry_fails_without_bwrap(monkeypatch, tmp_path, capsys):
+    isolated_main(monkeypatch, tmp_path, [])
+
+    def missing(*a, **k):
+        raise re_.SandboxError("bubblewrap (bwrap) is not installed")
+
+    monkeypatch.setattr(re_, "make_sandbox", missing)
+    assert re_.main(["--self-test"]) != 0
+    assert "bubblewrap (bwrap) is not installed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("keep", [slice(None, -1), slice(1, None), slice(None, 3)])
+def test_a_run_with_a_check_missing_from_the_report_starts_no_case(
+    monkeypatch, tmp_path, capsys, keep
+):
+    ran = isolated_main(monkeypatch, tmp_path, good_report()[keep])
+    assert re_.main(["--case", "c"]) != 0
+    assert ran == []
+    text = capsys.readouterr()
+    assert "refus" in text.out + text.err
+
+
+def test_a_run_with_an_unknown_extra_check_starts_no_case(monkeypatch, tmp_path, capsys):
+    report = [*good_report(), {"name": "surprise", "ok": True, "detail": ""}]
+    ran = isolated_main(monkeypatch, tmp_path, report)
+    assert re_.main(["--case", "c"]) != 0
+    assert ran == []
+    text = capsys.readouterr()
+    assert "refus" in text.out + text.err
+
+
+def test_a_run_with_a_repeated_check_starts_no_case(monkeypatch, tmp_path):
+    ran = isolated_main(monkeypatch, tmp_path, [*good_report(), good_report()[0]])
+    assert re_.main(["--case", "c"]) != 0
+    assert ran == []
+
+
 def test_the_runner_prints_each_self_test_line_before_the_first_case(monkeypatch, tmp_path, capsys):
     isolated_main(monkeypatch, tmp_path, good_report())
     passed = {
@@ -903,12 +977,32 @@ def bwrap_problem():
     return None
 
 
+def skip_or_fail(why, environ=os.environ):
+    """Skip a real-sandbox test that cannot run here, unless the environment demands a sandbox
+    (REQUIRE_BWRAP=1, set in CI): then the missing sandbox is a failure, never a skip."""
+    if environ.get("REQUIRE_BWRAP") == "1":
+        pytest.fail(f"REQUIRE_BWRAP=1 but the real sandbox cannot run: {why}")
+    print(f"SKIP real sandbox tests: {why}", file=sys.stderr)
+    pytest.skip(why)
+
+
+def test_a_missing_sandbox_skips_the_real_tests_by_default():
+    with pytest.raises(pytest.skip.Exception, match="not installed"):
+        skip_or_fail("bubblewrap (bwrap) is not installed", {})
+    with pytest.raises(pytest.skip.Exception):
+        skip_or_fail("bubblewrap (bwrap) is not installed", {"REQUIRE_BWRAP": "0"})
+
+
+def test_a_required_sandbox_that_cannot_run_fails_instead_of_skipping():
+    with pytest.raises(pytest.fail.Exception, match=r"REQUIRE_BWRAP=1.*not installed"):
+        skip_or_fail("bubblewrap (bwrap) is not installed", {"REQUIRE_BWRAP": "1"})
+
+
 @pytest.fixture
 def real_bwrap():
     why = bwrap_problem()
     if why:
-        print(f"SKIP real sandbox tests: {why}", file=sys.stderr)
-        pytest.skip(why)
+        skip_or_fail(why)
     return shutil.which("bwrap")
 
 

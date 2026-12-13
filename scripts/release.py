@@ -6,6 +6,7 @@ python3 scripts/release.py preflight X.Y.Z [--allow-major]   # before preparing
 python3 scripts/release.py changelog X.Y.Z [--date YYYY-MM-DD] # [Unreleased] -> [X.Y.Z]
 python3 scripts/release.py publish-check X.Y.Z               # before tagging
 python3 scripts/release.py notes X.Y.Z                       # release notes to stdout
+python3 scripts/release.py pr-body X.Y.Z                     # release PR description to stdout
 """
 
 from __future__ import annotations
@@ -16,6 +17,9 @@ import subprocess
 import sys
 from datetime import date
 from pathlib import Path
+
+from ensure_cla import HEADING as CLA_HEADING
+from ensure_cla import TEMPLATE as PR_TEMPLATE
 
 ROOT = Path(__file__).resolve().parents[1]
 CHANGELOG = ROOT / "CHANGELOG.md"
@@ -72,6 +76,21 @@ def notes(text: str, version: str) -> str:
         raise ReleaseError(f"CHANGELOG.md has no section for {version}")
     nxt = re.search(r"^## \[", text[m.end() :], re.M)
     return text[m.end() : m.end() + (nxt.start() if nxt else len(text))].strip() + "\n"
+
+
+def pr_body(text: str, version: str, template: str) -> str:
+    """The release PR description: the release notes, then the template's CLA declaration.
+
+    A release PR is opened from the command line, which skips the PR template, and the `cla`
+    check fails on a description without the declaration. The notes alone stay the text of the
+    published GitHub release.
+    """
+    start = template.find(CLA_HEADING)
+    if start == -1:
+        raise ReleaseError(
+            f"the PR template has no '{CLA_HEADING}' section — the release PR needs it"
+        )
+    return notes(text, version) + "\n" + template[start:].strip() + "\n"
 
 
 def preflight_problems(
@@ -131,7 +150,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("step", choices=["preflight", "changelog", "publish-check", "notes"])
+    ap.add_argument("step", choices=["preflight", "changelog", "publish-check", "notes", "pr-body"])
     ap.add_argument("version")
     ap.add_argument("--date", default=date.today().isoformat())
     ap.add_argument("--allow-major", action="store_true")
@@ -171,6 +190,8 @@ def main(argv=None) -> int:
             if probs:
                 return 1
             print(f"ready to tag {a.version}")
+        elif a.step == "pr-body":
+            sys.stdout.write(pr_body(text, a.version, PR_TEMPLATE.read_text()))
         else:
             sys.stdout.write(notes(text, a.version))
     except ReleaseError as e:

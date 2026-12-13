@@ -50,8 +50,6 @@ machine on the user's computer, with network access limited by the organisation'
       once ECMWF confirms the endpoint is a production service)
 
 - [ ] Confirm with ECMWF: public WMS token policy and public surface layers (2t, tp)
-- [ ] CI secret `ANTHROPIC_API_KEY` for the evals workflow
-
 - [ ] Run the eval cases on pi (`make evals AGENT=pi MODEL=…`) once pi has a login or API key
       on the eval machine; full opencode runs across models
 

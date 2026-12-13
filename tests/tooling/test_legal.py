@@ -114,14 +114,132 @@ def test_codeowners_assigns_the_maintainer():
     assert ["*", "@tlmquintino"] in rules
 
 
+EVALS = (ROOT / ".github" / "workflows" / "evals.yml").read_text()
+
+
+def _steps(text: str) -> list[str]:
+    """Each step of the workflow as its own text."""
+    return re.findall(r"^      - .*\n(?:        .*\n|\n)*", text, re.M)
+
+
+def _step(fragment: str) -> str:
+    found = [s for s in _steps(EVALS) if fragment in s]
+    assert len(found) == 1, f"{len(found)} steps contain {fragment!r}"
+    return found[0]
+
+
+def _index(fragment: str) -> int:
+    return next(i for i, s in enumerate(_steps(EVALS)) if fragment in s)
+
+
+def test_evals_workflow_runs_only_on_main_in_the_evals_environment():
+    job = EVALS[EVALS.index("\njobs:") :]
+    assert re.search(r"^    if: github\.ref == 'refs/heads/main'$", job, re.M)
+    assert re.search(r"^    environment: evals$", job, re.M)
+    assert re.search(r"^permissions:\n  contents: read$", EVALS, re.M)
+    assert not re.search(r"^\s*[\w-]+:\s*write\s*$", EVALS, re.M)
+
+
 def test_evals_workflow_never_interpolates_inputs_into_shell():
-    wf = (ROOT / ".github" / "workflows" / "evals.yml").read_text()
-    run_lines = [
-        ln for ln in wf.splitlines() if "make evals" in ln or ln.strip().startswith("run:")
+    for n, line in enumerate(EVALS.splitlines(), 1):
+        if "${{" in line and "inputs" in line:
+            assert re.fullmatch(r"\s+IN_[A-Z]+: \$\{\{ inputs\.[a-z]+ \}\}", line), (n, line)
+    assert "github.event.inputs" not in EVALS
+    # an input reaches only steps through `env:`: no run line holds an expression
+    run_blocks = re.findall(r"^\s+run: .*\n(?:\s{10,}.*\n)*", EVALS, re.M)
+    assert run_blocks and not any("${{" in b for b in run_blocks)
+    assert re.search(r"@anthropic-ai/claude-code@\d+\.\d+\.\d+", EVALS)
+
+
+def test_evals_inputs_are_validated_before_anything_else_runs():
+    validate = _step("Validate inputs")
+    for fragment in ("IN_MODEL", "IN_REPEAT", "IN_CASES", "evals/cases/"):
+        assert fragment in validate
+    assert _index("Validate inputs") < _index("npm install")
+    assert _index("Validate inputs") < _index("apt-get install")
+    assert _index("Validate inputs") < _index("make evals")
+
+
+def test_evals_key_reaches_one_step_and_the_scan_runs_in_it():
+    assert EVALS.count("secrets.") == 1 and "secrets.ANTHROPIC_API_KEY" in EVALS
+    step = _step("secrets.ANTHROPIC_API_KEY")
+    assert "make evals" in step and "python3 scripts/scan_artifacts.py evals/runs" in step
+    assert step.index("make evals") < step.index("scripts/scan_artifacts.py")
+    assert "always()" not in step and "continue-on-error" not in step and "|| true" not in step
+    assert "ANTHROPIC_API_KEY:" in step and 'EVAL_BARE: "1"' in step
+    # the old literal grep (which skipped when the key was empty) is gone
+    assert "grep" not in EVALS
+
+
+def test_evals_upload_runs_only_after_a_clean_scan():
+    assert "always()" not in EVALS and "failure()" not in EVALS
+    step = _step("actions/upload-artifact")
+    assert re.search(r"^        if: success\(\)$", step, re.M)
+    assert _index("secrets.ANTHROPIC_API_KEY") < _index("actions/upload-artifact")
+    days = re.search(r"retention-days: (\d+)", step)
+    assert days and 1 <= int(days.group(1)) <= 7
+    assert "path: evals/runs/" in step
+
+
+def test_evals_check_the_sandbox_before_they_use_the_key():
+    assert _index("apt-get install") < _index("scripts/run_evals.py --self-test")
+    assert _index("scripts/run_evals.py --self-test") < _index("secrets.ANTHROPIC_API_KEY")
+    assert "kernel.apparmor_restrict_unprivileged_userns=0" in _step("apt-get install")
+    assert "bubblewrap" in _step("apt-get install")
+
+
+def _validation_script() -> str:
+    step = _step("Validate inputs")
+    return re.search(r"run: \|\n((?:          .*\n)+)", step).group(1)
+
+
+def _validate(env: dict[str, str]):
+    import os
+    import subprocess
+
+    full = {"PATH": os.environ["PATH"], **env}
+    return subprocess.run(
+        ["bash", "-e", "-c", _validation_script()],
+        cwd=ROOT,
+        env=full,
+        capture_output=True,
+        text=True,
+    )
+
+
+GOOD = {"IN_MODEL": "haiku", "IN_REPEAT": "1", "IN_CASES": "od-latest-run"}
+
+
+def test_evals_validation_accepts_good_inputs():
+    assert _validate(GOOD).returncode == 0
+    assert _validate({**GOOD, "IN_MODEL": "opus", "IN_REPEAT": "3"}).returncode == 0
+    assert _validate({**GOOD, "IN_CASES": "od-latest-run ek-humidity"}).returncode == 0
+
+
+def test_evals_validation_refuses_bad_inputs():
+    bad = [
+        {"IN_MODEL": "gpt-6"},
+        {"IN_MODEL": ""},
+        {"IN_MODEL": "haiku; id"},
+        {"IN_REPEAT": "0"},
+        {"IN_REPEAT": "4"},
+        {"IN_REPEAT": "1x"},
+        {"IN_REPEAT": "1\n2"},
+        {"IN_REPEAT": ""},
+        {"IN_CASES": ""},
+        {"IN_CASES": "   "},
+        {"IN_CASES": "no-such-case"},
+        {"IN_CASES": "od-latest-run;id"},
+        {"IN_CASES": "od-latest-run $(id)"},
+        {"IN_CASES": "OD-latest-run"},
+        {"IN_CASES": "../evals/cases/od-latest-run"},
+        {"IN_CASES": "*"},
+        {"IN_CASES": "od-latest-run\nek-humidity"},
+        {"IN_CASES": "-od-latest-run"},
     ]
-    assert not any("${{ inputs." in ln for ln in run_lines)
-    assert re.search(r"@anthropic-ai/claude-code@\d+\.\d+\.\d+", wf)
-    assert "retention-days" in wf and 'grep -rqF -- "$ANTHROPIC_API_KEY"' in wf
+    for change in bad:
+        p = _validate({**GOOD, **change})
+        assert p.returncode != 0, change
 
 
 def test_plugin_icon_present_and_licensed():

@@ -139,7 +139,7 @@ release-prepare: ## Gate, bump, changelog, release PR: make release-prepare VERS
 	git add -A
 	git commit -m "chore: release $(VERSION)"
 	git push -u origin release/$(VERSION)
-	$(PY) scripts/release.py notes $(VERSION) | gh pr create --base main \
+	$(PY) scripts/release.py pr-body $(VERSION) | gh pr create --base main \
 		--head release/$(VERSION) --title "chore: release $(VERSION)" --body-file -
 
 release-publish: ## After the release PR is merged: tag X.Y.Z and publish the GitHub release

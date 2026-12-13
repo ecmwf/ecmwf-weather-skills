@@ -2,8 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic release steps (scripts/release.py, driven by the Makefile)."""
 
+import subprocess
+import sys
+
+import ensure_cla
 import pytest
 import release
+from conftest import ROOT
 
 CL = """# Changelog
 
@@ -46,6 +51,53 @@ def test_notes():
     assert release.notes(out, "0.1.8").strip() == "### Added\n\n- A thing."
     with pytest.raises(release.ReleaseError):
         release.notes(out, "9.9.9")
+
+
+TEMPLATE = (ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text()
+CLA_SECTION = TEMPLATE[TEMPLATE.index("## Contributor Licence Agreement") :]
+
+
+def test_notes_carry_no_declaration():
+    out = release.move_unreleased(CL, "0.1.8", "2026-10-05")
+    assert release.notes(out, "0.1.8") == "### Added\n\n- A thing.\n"
+    assert "Contributor Licence Agreement" not in release.notes(out, "0.1.8")
+
+
+def test_pr_body_is_the_notes_then_the_template_declaration():
+    out = release.move_unreleased(CL, "0.1.8", "2026-10-05")
+    body = release.pr_body(out, "0.1.8", TEMPLATE)
+    assert body == release.notes(out, "0.1.8") + "\n" + CLA_SECTION
+    assert body.endswith("\n") and not body.endswith("\n\n")
+
+
+def test_pr_body_passes_the_cla_check(tmp_path):
+    out = release.move_unreleased(CL, "0.1.8", "2026-10-05")
+    f = tmp_path / "body.md"
+    f.write_text(release.pr_body(out, "0.1.8", TEMPLATE))
+    assert ensure_cla.main(["ensure_cla.py", "--check", str(f)]) == 0
+
+
+def test_pr_body_refuses_a_template_without_the_declaration():
+    out = release.move_unreleased(CL, "0.1.8", "2026-10-05")
+    with pytest.raises(release.ReleaseError, match="Contributor Licence Agreement"):
+        release.pr_body(out, "0.1.8", "## Description\n")
+
+
+def test_pr_body_refuses_an_unknown_version():
+    with pytest.raises(release.ReleaseError, match=r"9\.9\.9"):
+        release.pr_body(CL, "9.9.9", TEMPLATE)
+
+
+def test_pr_body_command_prints_the_body_of_the_real_changelog():
+    version = release.current_version()
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "release.py"), "pr-body", version],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.endswith(CLA_SECTION)
 
 
 @pytest.mark.parametrize(

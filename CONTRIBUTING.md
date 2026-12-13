@@ -57,8 +57,12 @@ SPDX-License-Identifier: Apache-2.0
 
 Every pull request ends with the ECMWF CLA declaration — by submitting it you agree to the
 [ECMWF Contributor Licence Agreement](https://github.com/ecmwf/codex/blob/main/Legal/Contributor-License-Agreement.md).
-The pull request template contains it, and the `cla` workflow adds it to any description that
-lacks it (e.g. PRs opened from the command line). Add yourself to `CONTRIBUTORS`.
+The pull request template contains it. The description must hold that section, unchanged: the
+`cla` check fails until it does, and nothing adds it for you. Pull requests opened from the
+command line (`gh pr create --body`) or the API skip the template, so paste the section from
+`.github/PULL_REQUEST_TEMPLATE.md` at the end of the description. If the check fails, edit the
+description on GitHub and the check runs again. Release pull requests get the section from
+`make release-prepare`. Add yourself to `CONTRIBUTORS`.
 
 `main` is protected: every change goes through a pull request; only admins and maintainers can
 bypass this.

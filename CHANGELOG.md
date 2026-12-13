@@ -11,6 +11,33 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow
 
 ## [Unreleased]
 
+GitHub Actions run again for this repository, after having been paused for a security review.
+The four workflows now only read the repository.
+
+### Changed
+
+- The `cla` workflow is a read-only `pull_request` check (opened, edited, reopened,
+  synchronize) instead of a `pull_request_target` job that edited the description. It runs
+  the base commit's `scripts/ensure_cla.py --check` on the description read from the event file
+  and fails when the CLA declaration is missing or altered; nothing adds it any more.
+  `CONTRIBUTING.md` says so.
+- `make release-prepare` opens the release PR with `release.py pr-body`: the changelog section
+  followed by the CLA declaration from the pull request template, so the release PR passes the
+  check. The published release text (`release.py notes`) is unchanged.
+- The weekly workflow is read-only: live tests, `make links`, `make check-endpoints` and
+  `make references-check`. It fails when the generated references drift and no longer opens a
+  pull request or bumps the version; regenerate with `make references` in a normal PR.
+- The `tests` workflow installs bubblewrap, allows unprivileged user namespaces on the runner,
+  runs `scripts/run_evals.py --self-test` and runs `make all` with `REQUIRE_BWRAP=1`, so the
+  real-sandbox isolation tests cannot be skipped in CI.
+- The manual `skill-evals` workflow runs only on `main`, in the GitHub environment `evals`
+  (deployment branches: `main` only) that holds the API key. It checks its inputs first, runs the
+  sandbox self-test before the key is in any step, runs the evals and the new
+  `scripts/scan_artifacts.py` (fails if any file to upload contains the key) in the one step
+  that has the key, and uploads the transcripts only after that step succeeded.
+- `AGENTS.md` describes the four workflows and says that third-party actions must be pinned to
+  full commit SHAs, which the repository setting `sha_pinning_required` enforces.
+
 ## [0.9.0] - 2026-11-08
 
 **Skill feedback, filed only on your yes.** A new skill turns what a task taught into one

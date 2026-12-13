@@ -214,11 +214,25 @@ Makefile wraps the scripts below, so there is one source of truth for each comma
   so they only change when a catalogue does.
 - **Pre-push hook**: `.githooks/pre-push` runs `make all`. Enable once per clone with
   `make setup` — agents must not change git config.
-- **CI** (`.github/workflows/`) calls the same `make` targets: `tests.yml` (`make all`,
-  `make test-earthkit`) on every push and PR; `weekly.yml` (live tests, `make links`,
-  `make references` → PR with a MICRO bump); `evals.yml` (manual, Claude Code `--bare` with
-  `ANTHROPIC_API_KEY`, choose the model). Third-party actions are pinned to full commit SHAs
-  with the release in a comment; update both together.
+- **CI** (`.github/workflows/`) calls the same `make` targets. All four workflows are read-only
+  (`contents: read`), run on GitHub-hosted runners and use no `pull_request_target`:
+  - `tests.yml` — every push to main and every PR: installs bubblewrap, allows unprivileged user
+    namespaces on the runner, runs `scripts/run_evals.py --self-test`, then `make all` with
+    `REQUIRE_BWRAP=1` (the real-sandbox isolation tests fail instead of skipping) and
+    `make test-earthkit`.
+  - `cla.yml` — a `pull_request` check (opened, edited, reopened, synchronize) that runs the base
+    commit's `scripts/ensure_cla.py --check` on the description read from the event file. It
+    fails when the CLA declaration is missing or altered; nothing adds it.
+  - `weekly.yml` — Mondays and on demand: live tests, `make links`, `make check-endpoints` and
+    `make references-check`. It fails on reference drift; the maintainer regenerates with
+    `make references` in a normal PR. It opens no PR and bumps no version.
+  - `evals.yml` — manual, main only, in the GitHub environment `evals` (deployment branches:
+    main only), which holds the `ANTHROPIC_API_KEY` secret. It validates its inputs, runs the
+    sandbox self-test before the key is in any step, runs the evals and
+    `scripts/scan_artifacts.py` in the one step that has the key, and uploads the transcripts
+    only after that step succeeded.
+- **Pin third-party actions to full commit SHAs**, with the release in a comment; update both
+  together. The repository setting `sha_pinning_required` enforces it.
 - **`reuse lint` and new directories**: before a new directory is tracked by git, `reuse` reports
   its ignored `__pycache__` files as unlicensed. Stage new files (`git add`) before `make all`.
 - **Editing Python with scripts**: a formatter may reflow files after each write, so scripted
@@ -330,7 +344,7 @@ How it isolates the agent:
   --setting-sources project --output-format stream-json --verbose --permission-mode
   bypassPermissions --max-budget-usd <cap>`. `--setting-sources project` keeps user settings and
   plugins out; the temp dir has no project settings. (`--bare` would be stricter but needs
-  `ANTHROPIC_API_KEY`; use it in CI.)
+  `ANTHROPIC_API_KEY`; the manual `evals.yml` workflow uses it.)
 - **Codex**: skills copied into `<tmp>/.agents/skills/` (not symlinked: `find` does not descend into symlinked directories), then `codex exec --skip-git-repo-check
   -C <tmp> --json "<prompt>"`.
 - **opencode** (2.x): skills copied into `<tmp>/.agents/skills/`, then `opencode run
@@ -412,6 +426,8 @@ hosts block below is defence in depth, not a firewall:
   credentials, linked by name into that `HOME` (`DATA_CREDENTIALS` in `tests/conftest.py`; never
   read or copied, and no issue-service location is linked). `tests/evals/test_isolation.py` starts a real
   sandbox around canary files and checks all of the above; a test that needs a fake starts one itself.
+  `run_evals.py --self-test` runs only the sandbox probe (no case); CI runs it, and sets
+  `REQUIRE_BWRAP=1` so the real-sandbox tests fail instead of skipping when bubblewrap is unusable.
 
 **The ECMWF MCP server is on by default**, the way each agent would get it from the plugin
 (server and URL read from the plugin's `mcp.json`); `--no-mcp` (`make evals MCP=0`) runs
@@ -455,7 +471,7 @@ pass 2/3.
 
 Result states: `PASS`, `FAIL` (skill/script problem — fix the skill), `ERROR` (the agent never
 ran — auth, quota, CLI missing; not a skill result). Prerequisites: `claude` logged in (`claude
-/login`, or `ANTHROPIC_API_KEY` + `--bare` in CI); `codex` logged in; `gemini` needs
+/login`, or `ANTHROPIC_API_KEY` + `--bare` in the `evals.yml` workflow); `codex` logged in; `gemini` needs
 `GEMINI_API_KEY`. Gemini's JSON output has no command log, so only `skill`/`final`/`file`
 expectations are meaningful for it.
 
@@ -568,8 +584,10 @@ Agents run them only when the maintainer asks for a release.
    3. Branch `release/X.Y.Z`; `bump_version.py --set X.Y.Z` (manifests + every SKILL.md);
       `release.py changelog X.Y.Z` (moves `[Unreleased]` under `## [X.Y.Z] - <today>` and
       updates the compare links); `make docs all`.
-   4. Commits `chore: release X.Y.Z`, pushes, opens the release PR with the changelog section
-      as its body (the `cla` workflow adds the CLA declaration).
+   4. Commits `chore: release X.Y.Z`, pushes, opens the release PR. Its description is
+      `release.py pr-body X.Y.Z`: the changelog section followed by the CLA declaration from
+      `.github/PULL_REQUEST_TEMPLATE.md`, so the `cla` check passes. (The published GitHub release
+      text, `release.py notes`, has the changelog section only.)
 3. **Merge the release PR** once the required checks are green.
 4. **`make release-publish VERSION=X.Y.Z`**: switches to `main`, pulls, `release.py
    publish-check` (clean `main` = `origin/main`, manifests at X.Y.Z, changelog section present,
@@ -618,6 +636,8 @@ Follows ecmwf/codex `Legal/Open-Sourcing-Software.md` and `Legal/Copyright-And-L
 - Third-party code keeps its own header and licence; nothing incompatible with Apache 2.0.
 - **CLA declaration in every PR** (replaces CLA Assistant): the last section of
   `.github/PULL_REQUEST_TEMPLATE.md` is the single source of the declaration;
-  `.github/workflows/cla.yml` runs `scripts/ensure_cla.py` on every opened/edited PR and appends
-  it when missing or altered. Never remove or reword it in a PR description.
+  `.github/workflows/cla.yml` runs `scripts/ensure_cla.py --check` on every PR and fails when the
+  declaration is missing or altered. Nothing adds it for you: PRs opened from the template carry
+  it, and release PRs get it from `release.py pr-body`. Never remove or reword it in a PR
+  description.
 - Spelling: "licence" (noun), "license" (verb).

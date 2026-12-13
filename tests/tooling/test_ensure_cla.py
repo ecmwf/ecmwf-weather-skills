@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: 2026 European Centre for Medium-Range Weather Forecasts (ECMWF)
 # SPDX-License-Identifier: Apache-2.0
-"""Every pull request must carry the CLA declaration, even when opened without the template."""
+"""Every pull request must carry the CLA declaration; the `cla` check fails without it."""
+
+import re
 
 import ensure_cla
 import pytest
 from conftest import ROOT
 
 TEMPLATE = (ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text()
+WORKFLOW = (ROOT / ".github" / "workflows" / "cla.yml").read_text()
 
 
 def test_section_is_read_from_the_template():
@@ -15,36 +18,6 @@ def test_section_is_read_from_the_template():
         s.startswith("## Contributor Licence Agreement") and "Contributor-License-Agreement.md" in s
     )
     assert "## Checklist" not in s
-
-
-def test_appended_when_missing():
-    out = ensure_cla.with_cla("Fixes the meteogram axis.", TEMPLATE)
-    assert out.startswith("Fixes the meteogram axis.")
-    assert out.rstrip().endswith(ensure_cla.cla_section(TEMPLATE).rstrip())
-
-
-def test_empty_body_gets_the_declaration():
-    assert ensure_cla.with_cla("", TEMPLATE).strip() == ensure_cla.cla_section(TEMPLATE).strip()
-    assert ensure_cla.with_cla(None, TEMPLATE).strip() == ensure_cla.cla_section(TEMPLATE).strip()
-
-
-def test_unchanged_when_present_so_edits_do_not_loop():
-    body = ensure_cla.with_cla("text", TEMPLATE)
-    assert ensure_cla.with_cla(body, TEMPLATE) == body
-    assert ensure_cla.with_cla(TEMPLATE, TEMPLATE) == TEMPLATE
-
-
-def test_altered_declaration_is_restored():
-    body = TEMPLATE.replace("I agree to the terms", "I do not agree to the terms")
-    assert ensure_cla.cla_section(TEMPLATE).strip() in ensure_cla.with_cla(body, TEMPLATE)
-
-
-def test_workflow_never_runs_pull_request_code():
-    wf = (ROOT / ".github" / "workflows" / "cla.yml").read_text()
-    assert "pull_request_target:" in wf and "opened, edited, reopened" in wf
-    assert "github.event.pull_request.base.sha" in wf
-    assert "head.sha" not in wf and "head.ref" not in wf
-    assert "python3 scripts/ensure_cla.py" in wf
 
 
 def run_check(tmp_path, body, capsys):
@@ -112,18 +85,56 @@ def test_check_fails_when_the_declaration_is_altered(tmp_path, capsys):
     assert "Edit the pull request description" in out.err
 
 
-def test_check_without_a_file_is_a_usage_error(capsys):
-    assert ensure_cla.main(["ensure_cla.py", "--check"]) == 2
-    assert ensure_cla.main(["ensure_cla.py", "--check", "a", "b"]) == 2
-
-
-def test_append_mode_is_unchanged(tmp_path, capsys):
+def test_usage_error_without_check_flag(tmp_path, capsys):
     f = tmp_path / "body.md"
-    f.write_text("Fixes the axis.\n")
-    assert ensure_cla.main(["ensure_cla.py", str(f)]) == ensure_cla.CHANGED
-    assert capsys.readouterr().out.rstrip().endswith(ensure_cla.cla_section(TEMPLATE).rstrip())
     f.write_text(TEMPLATE)
-    assert ensure_cla.main(["ensure_cla.py", str(f)]) == 0
+    assert ensure_cla.main(["ensure_cla.py", str(f)]) == 2
+    assert ensure_cla.main(["ensure_cla.py"]) == 2
+
+
+def test_workflow_is_a_read_only_pull_request_check():
+    assert "pull_request_target" not in WORKFLOW
+    assert re.search(
+        r"^on:\n  pull_request:\n    types: \[opened, edited, reopened, synchronize\]$",
+        WORKFLOW,
+        re.M,
+    )
+    assert re.search(r"^permissions:\n  contents: read\n(?!\s+\S)", WORKFLOW, re.M)
+    assert WORKFLOW.count("permissions:") == 1
+    assert re.search(r"^  declaration:$", WORKFLOW, re.M)
+
+
+def test_workflow_reads_the_body_from_the_event_file_and_writes_nothing():
+    assert "$GITHUB_EVENT_PATH" in WORKFLOW
+    assert "python3 scripts/ensure_cla.py --check" in WORKFLOW
+    run_blocks = re.findall(r"run: \|\n((?:      .*\n?)+)", WORKFLOW)
+    assert run_blocks
+    assert not any("${{" in block for block in run_blocks)
+    assert "github.event.pull_request.body" not in WORKFLOW
+    assert "gh " not in re.sub(r"#.*", "", WORKFLOW)
+    assert "GH_TOKEN" not in WORKFLOW and "github.token" not in WORKFLOW
+    assert "secrets." not in WORKFLOW
+    assert "persist-credentials: false" in WORKFLOW
+
+
+def test_workflow_checks_out_the_base_commit_never_the_pull_request():
+    steps = re.findall(
+        r"uses: actions/checkout@\S+.*\n((?:          .*\n|        with:\n)+)", WORKFLOW
+    )
+    assert len(steps) == 1, "exactly one checkout step with a with: block"
+    with_block = steps[0]
+    refs = re.findall(r"^\s+ref: (.*)$", with_block, re.M)
+    assert refs == ["${{ github.event.pull_request.base.sha }}"]
+    assert "persist-credentials: false" in with_block
+    code = re.sub(r"(?m)^\s*#.*$", "", WORKFLOW)
+    assert "head.sha" not in code and "head.ref" not in code and "head.repo" not in code
+    assert "github.sha" not in code and "refs/pull" not in code
+
+
+def test_actions_are_pinned_to_full_commit_shas():
+    uses = re.findall(r"uses: (\S+)", WORKFLOW)
+    assert uses
+    assert all(re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", u) for u in uses)
 
 
 @pytest.mark.parametrize(

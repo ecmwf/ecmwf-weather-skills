@@ -1,15 +1,13 @@
 # SPDX-FileCopyrightText: 2026 European Centre for Medium-Range Weather Forecasts (ECMWF)
 # SPDX-License-Identifier: Apache-2.0
-"""Make sure a pull-request description carries the ECMWF CLA declaration.
+"""Check that a pull-request description carries the ECMWF CLA declaration.
 
 The declaration's single source of truth is the "## Contributor Licence Agreement" section of
 .github/PULL_REQUEST_TEMPLATE.md. GitHub only prefills the template for PRs opened in the web
-UI; PRs created through the API or `gh pr create --body` skip it. The `cla` workflow runs this
-script on every opened/edited PR and appends the declaration when it is missing or altered.
-`--check` only reports: it fails unless the description ends with the declaration, unaltered.
+UI; PRs created through the API or `gh pr create --body` skip it. The read-only `cla` workflow
+runs this script on every PR and fails until the description holds the declaration unaltered.
+Release PRs get it from `release.py pr-body`.
 
-  python3 scripts/ensure_cla.py body.md      # prints the description with the declaration
-                                             # exit 0 = unchanged, 10 = declaration appended
   python3 scripts/ensure_cla.py --check body.md   # exit 0 = declaration last and unaltered
                                                   # exit 1 = missing, altered or not last (stderr)
                                                   # exit 2 = wrong usage
@@ -25,7 +23,6 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
 HEADING = "## Contributor Licence Agreement"
 CLA_NAME = "Contributor Licence Agreement"
-CHANGED = 10
 
 
 def cla_section(template: str) -> str:
@@ -33,14 +30,6 @@ def cla_section(template: str) -> str:
     start = template.index(HEADING)
     nxt = template.find("\n## ", start + len(HEADING))
     return (template[start:] if nxt == -1 else template[start:nxt]).strip() + "\n"
-
-
-def with_cla(body: str | None, template: str) -> str:
-    body = (body or "").replace("\r\n", "\n")
-    section = cla_section(template)
-    if section.strip() in body:
-        return body
-    return (body.rstrip() + "\n\n" if body.strip() else "") + section
 
 
 def _normal(text: str | None) -> str:
@@ -93,26 +82,17 @@ def problem_report(body: str | None, template: str) -> str:
     )
 
 
-def check(path: str) -> int:
-    body = Path(path).read_text()
+def main(argv: list[str]) -> int:
+    if len(argv) != 3 or argv[1] != "--check":
+        print(__doc__, file=sys.stderr)
+        return 2
+    body = Path(argv[2]).read_text()
     template = TEMPLATE.read_text()
     if has_declaration(body, template):
         print("CLA declaration present.")
         return 0
     print(problem_report(body, template), file=sys.stderr)
     return 1
-
-
-def main(argv: list[str]) -> int:
-    if len(argv) == 3 and argv[1] == "--check":
-        return check(argv[2])
-    if len(argv) != 2 or argv[1] == "--check":
-        print(__doc__, file=sys.stderr)
-        return 2
-    body = Path(argv[1]).read_text()
-    out = with_cla(body, TEMPLATE.read_text())
-    sys.stdout.write(out)
-    return 0 if out == body.replace("\r\n", "\n") else CHANGED
 
 
 if __name__ == "__main__":
