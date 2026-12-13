@@ -5,9 +5,14 @@
 # Third-party actions are pinned to full commit SHAs (ecmwf/codex audit guidance); the
 # comment names the release each SHA belongs to.
 #
-# Manual, main only. The API key lives in the `evals` environment (deployment branch: main) and
-# is given to one step: the one that runs the evals and then scans every file to be uploaded for
-# the key. The upload runs only when that step succeeded.
+# Manual, main only, in the GitHub environment `evals` (deployment branch: main). No API key is
+# stored anywhere: the job asks GitHub for an identity token (a permission of this job only) and
+# `scripts/run_evals.py` hands it to Claude Code, which trades it with Anthropic for an access
+# token that lives minutes (workload identity federation). The four IDs
+# of the federation are not secret: they are variables of the `evals` environment. The request
+# settings that mint identity tokens stay with the runner; the agent runs in a bubblewrap sandbox
+# that never receives them. The scan checks every file to be uploaded for a credential, and the
+# upload runs only when the evals and the scan succeeded.
 name: skill-evals
 on:
   workflow_dispatch:
@@ -30,6 +35,9 @@ jobs:
   claude:
     if: github.ref == 'refs/heads/main'
     environment: evals
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,13 +61,46 @@ jobs:
             n=$((n + 1))
           done
           [ "$n" -ge 1 ] || fail "give at least one case"
+      - name: Check the federation settings
+        # The four IDs are variables of the GitHub environment `evals` (Settings, Environments,
+        # evals, Variables): checked here so a missing one stops the job before anything installs.
+        env:
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+        run: |
+          missing=""
+          for name in ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID \
+            ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID ACTIONS_ID_TOKEN_REQUEST_URL; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "not set:$missing" >&2
+            echo "The four ANTHROPIC_* IDs are variables of the GitHub environment 'evals':" >&2
+            echo "Settings > Environments > evals > Variables (their values: Claude Console >" >&2
+            echo "Workload identity federation). The job also needs 'permissions: id-token: write'." >&2
+            exit 1
+          fi
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with: { node-version: "22" }
-      # Pinned: an unpinned install would run whatever npm serves next to the API key.
-      - run: npm install -g --ignore-scripts @anthropic-ai/claude-code@2.1.289
+      # Pinned, with every lifecycle script off. A job with the permission to request an identity
+      # token holds the request settings in every step, so each install step starts by dropping
+      # them from its own shell (before any command substitution in it runs). `--ignore-scripts`
+      # also skips the package's own postinstall, which puts the native binary in place: the
+      # next step runs that one script.
+      - name: Install the pinned Claude Code
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          npm install -g --ignore-scripts @anthropic-ai/claude-code@2.1.289
+      - name: Finish the Claude Code install and check it starts
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs"
+          claude --version
       # Every agent runs in a bubblewrap sandbox; ubuntu 24.04 needs unprivileged user
-      # namespaces allowed for it. The self-test runs before the key exists in any step.
+      # namespaces allowed for it. The self-test runs before any eval.
       - name: Install bubblewrap and allow unprivileged user namespaces
         run: |
           sudo apt-get update
@@ -69,10 +110,15 @@ jobs:
           fi
       - name: Eval sandbox self-test
         run: python3 scripts/run_evals.py --self-test
-      - name: Fresh agent, plugin only, then scan the transcripts for the key
+      # The runner reads the identity token request settings from this step's environment (the job
+      # permission provides them) and never passes them on: the agent gets a profile, a private
+      # HOME and nothing else of the federation.
+      - name: Fresh agent, plugin only, signed in by workload identity federation, then scan
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          EVAL_BARE: "1"
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
           IN_MODEL: ${{ inputs.model }}
           IN_REPEAT: ${{ inputs.repeat }}
           IN_CASES: ${{ inputs.cases }}

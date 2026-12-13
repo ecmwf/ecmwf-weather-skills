@@ -31,10 +31,30 @@ The four workflows now only read the repository.
   runs `scripts/run_evals.py --self-test` and runs `make all` with `REQUIRE_BWRAP=1`, so the
   real-sandbox isolation tests cannot be skipped in CI.
 - The manual `skill-evals` workflow runs only on `main`, in the GitHub environment `evals`
-  (deployment branches: `main` only) that holds the API key. It checks its inputs first, runs the
-  sandbox self-test before the key is in any step, runs the evals and the new
-  `scripts/scan_artifacts.py` (fails if any file to upload contains the key) in the one step
-  that has the key, and uploads the transcripts only after that step succeeded.
+  (deployment branches: `main` only). It stores no API key: Claude Code signs in through
+  workload identity federation, trading a short-lived GitHub identity token for an Anthropic
+  access token that lives minutes. Only the eval job may request an identity token
+  (`id-token: write`); the four federation IDs are not secret and are variables of the `evals`
+  environment, checked before anything installs. `scripts/run_evals.py` writes the profile in a
+  private folder, renews the identity token every minute while a case runs, gives the agent a
+  private, empty `HOME` and never the runner's request token, and stops before the first case
+  when the federation settings are incomplete; the sandbox probe fails if any `ACTIONS_*`
+  variable, API key, auth token or login reaches the agent. CI evals run without `--bare`,
+  which cannot sign in this way; the runner never passes it. The workflow checks its inputs
+  first, installs the pinned Claude Code and finishes its install explicitly (the install
+  skips lifecycle scripts, which left no binary), runs the sandbox self-test, then runs the evals
+  and `scripts/scan_artifacts.py` in one step, and uploads the transcripts only after that
+  step succeeded. In federation mode the agent's sandbox has a read-only file system (only its
+  working folder, private plugin copy, private `HOME`, data caches and `gh` logs are writable), so
+  it cannot change the scan or anything else the job runs afterwards. Each case gets empty private
+  `/tmp` and `/var/tmp`, and `/run` (with `$XDG_RUNTIME_DIR`) is covered by an empty file system,
+  so the Docker, containerd, podman, systemd and D-Bus sockets, which a read-only root would not
+  keep out, are not there; the sandbox also has its own IPC namespace. The sandbox probe checks
+  both (`readonly`, `sockets`), and `--self-test` runs read-only. Abstract Unix sockets are not
+  covered: they follow the network namespace, which the agent shares. Helper processes the
+  runner starts outside the sandbox get an allow-listed environment, and a token refresh that
+  outlasts its case publishes nothing. The scan needs no key: it fails on any `sk-ant-` credential or GitHub identity
+  token in a file or file name (also one that follows another JWT's header), and still checks `ANTHROPIC_API_KEY` when it is set.
 - `AGENTS.md` describes the four workflows and says that third-party actions must be pinned to
   full commit SHAs, which the repository setting `sha_pinning_required` enforces.
 

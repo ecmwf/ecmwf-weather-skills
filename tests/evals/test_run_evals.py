@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib.util
+import itertools
 import json
 import os
 import subprocess
@@ -205,12 +206,12 @@ def test_claude_command_isolated(tmp_path):
     assert cmd[cmd.index("--setting-sources") + 1] == "project"
 
 
-def test_claude_command_bare_in_ci(tmp_path, monkeypatch):
+def test_claude_command_is_never_bare(tmp_path, monkeypatch):
+    # --bare cannot authenticate through workload identity federation (it takes an API key or an
+    # apiKeyHelper only), so no run uses it, whatever the environment says
     monkeypatch.setenv("EVAL_BARE", "1")
-    cmd = re_.agent_command("claude", "hello", tmp_path, {})
-    assert "--bare" in cmd
-    monkeypatch.delenv("EVAL_BARE")
     assert "--bare" not in re_.agent_command("claude", "hello", tmp_path, {})
+    assert "--bare" not in re_.agent_command("claude", "hello", tmp_path, {}, federation=True)
 
 
 def test_command_match_sees_through_shell_variables():
@@ -896,16 +897,487 @@ def test_claude_mcp_server_status_is_recorded():
     assert re_.parse_transcript("codex", CODEX_STREAM)["mcp_servers"] == {}
 
 
-def test_bare_claude_gets_the_bundled_server_explicitly(tmp_path, monkeypatch):
-    # --bare skips plugin MCP servers; the plugin's own .mcp.json is passed instead.
-    monkeypatch.setenv("EVAL_BARE", "1")
+def test_federated_claude_gets_the_bundled_server_explicitly(tmp_path):
+    # in CI the plugin's own .mcp.json is passed, so the server is `ecmwf` (tools mcp__ecmwf__*)
     plugin = re_.plugin_copy(tmp_path / "p")
-    cmd = re_.agent_command("claude", "hi", tmp_path, {}, plugin=plugin)
+    cmd = re_.agent_command("claude", "hi", tmp_path, {}, plugin=plugin, federation=True)
     assert cmd[cmd.index("--mcp-config") + 1] == str(plugin / ".mcp.json")
-    off = re_.agent_command("claude", "hi", tmp_path, {}, plugin=plugin, mcp=False)
+    off = re_.agent_command("claude", "hi", tmp_path, {}, plugin=plugin, mcp=False, federation=True)
     assert "--mcp-config" not in off
-    monkeypatch.delenv("EVAL_BARE")
     assert "--mcp-config" not in re_.agent_command("claude", "hi", tmp_path, {}, plugin=plugin)
+
+
+# --- Claude through workload identity federation (the skill-evals workflow) ----------------------
+
+IDS = {
+    "ANTHROPIC_FEDERATION_RULE_ID": "fdrl_0123abcdEF",
+    "ANTHROPIC_ORGANIZATION_ID": "00000000-0000-4000-8000-000000000000",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID": "svac_0123abcdEF",
+    "ANTHROPIC_WORKSPACE_ID": "wrkspc_0123abcdEF",
+}
+REQUEST_URL = "https://pipelines.example/idtoken?api-version=2.0"
+REQUEST_TOKEN = "synthetic-request-token-0000"
+FED_ENVIRON = {
+    **IDS,
+    "ACTIONS_ID_TOKEN_REQUEST_URL": REQUEST_URL,
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN": REQUEST_TOKEN,
+}
+
+
+def identity_token(n: int) -> str:
+    """A synthetic identity token, different on every call (as a real one has its own `jti`)."""
+    return f"eyJhbGciOiJub25lIn0.eyJqdGkiOiJ0ZXN0LXtu{n:04d}.c2ln"
+
+
+class Minter:
+    """A token fetcher that never touches the network: it hands out a new token each call."""
+
+    def __init__(self, fail_from: int | None = None):
+        self.calls: list[tuple[str, str, str]] = []
+        self.fail_from = fail_from
+
+    def __call__(self, url, request_token, audience):
+        self.calls.append((url, request_token, audience))
+        if self.fail_from is not None and len(self.calls) >= self.fail_from:
+            raise re_.FederationError("the identity token service answered HTTP status 500")
+        return identity_token(len(self.calls))
+
+
+def federation_for(tmp_path, minter=None, interval=0.01, environ=None):
+    return re_.federation_from_environ(
+        FED_ENVIRON if environ is None else environ,
+        tmp_path / "federation",
+        "claude",
+        fetch=minter or Minter(),
+        interval=interval,
+    )
+
+
+def test_federation_is_off_without_any_of_its_settings(tmp_path):
+    assert re_.federation_from_environ({"PATH": "/bin"}, tmp_path / "f", "claude") is None
+    blank = {k: "" for k in FED_ENVIRON}
+    assert re_.federation_from_environ(blank, tmp_path / "f", "claude") is None
+    assert not (tmp_path / "f").exists()
+
+
+def test_federation_is_for_claude_only(tmp_path):
+    for agent in ("codex", "opencode", "gemini", "pi"):
+        assert re_.federation_from_environ(FED_ENVIRON, tmp_path / "f", agent) is None
+
+
+def test_federation_is_on_when_every_setting_is_there(tmp_path):
+    fed = federation_for(tmp_path)
+    assert fed is not None
+    assert fed.agent_env()["ANTHROPIC_PROFILE"] == re_.FEDERATION_PROFILE
+
+
+@pytest.mark.parametrize("missing", sorted(FED_ENVIRON))
+def test_incomplete_federation_settings_stop_the_run_naming_what_is_missing(tmp_path, missing):
+    for environ in (
+        {k: v for k, v in FED_ENVIRON.items() if k != missing},
+        {**FED_ENVIRON, missing: ""},
+        {**FED_ENVIRON, missing: "  "},
+    ):
+        with pytest.raises(re_.FederationError) as e:
+            re_.federation_from_environ(environ, tmp_path / "f", "claude")
+        text = str(e.value)
+        assert missing in text
+        for present in set(FED_ENVIRON) - {missing}:
+            assert present not in text.split("To run without federation")[0], present
+        assert "environment `evals`" in text and "Variables" in text and "id-token: write" in text
+        assert not any(v in text for v in (*IDS.values(), REQUEST_TOKEN))
+
+
+def test_federation_with_only_some_settings_is_an_error_not_a_silent_fallback(tmp_path):
+    # a stray ID alone (or the request URL alone) must not quietly turn into a run on whatever
+    # login the machine has
+    for name in IDS:
+        with pytest.raises(re_.FederationError):
+            re_.federation_from_environ({name: IDS[name]}, tmp_path / "f", "claude")
+    with pytest.raises(re_.FederationError):
+        re_.federation_from_environ(
+            {"ACTIONS_ID_TOKEN_REQUEST_URL": REQUEST_URL}, tmp_path, "claude"
+        )
+
+
+@pytest.mark.parametrize(
+    "name, bad",
+    [
+        ("ANTHROPIC_FEDERATION_RULE_ID", "rule-1"),
+        ("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_"),
+        ("ANTHROPIC_FEDERATION_RULE_ID", 'fdrl_x","base_url":"https://evil.example'),
+        ("ANTHROPIC_SERVICE_ACCOUNT_ID", "svac_a b"),
+        ("ANTHROPIC_WORKSPACE_ID", "ws_123"),
+        ("ANTHROPIC_ORGANIZATION_ID", "not-a-uuid"),
+    ],
+)
+def test_a_federation_id_of_the_wrong_shape_is_refused(tmp_path, name, bad):
+    # the IDs go into a JSON file: each must be what it says, nothing that could change the file
+    with pytest.raises(re_.FederationError, match=name):
+        re_.federation_from_environ({**FED_ENVIRON, name: bad}, tmp_path / "f", "claude")
+
+
+def test_the_request_url_must_be_https(tmp_path):
+    with pytest.raises(re_.FederationError, match=r"ACTIONS_ID_TOKEN_REQUEST_URL.*https"):
+        re_.federation_from_environ(
+            {**FED_ENVIRON, "ACTIONS_ID_TOKEN_REQUEST_URL": "http://pipelines.example/x"},
+            tmp_path / "f",
+            "claude",
+        )
+
+
+def test_the_profile_is_written_in_a_private_folder_outside_the_runs(tmp_path):
+    fed = federation_for(tmp_path)
+    profile = json.loads(
+        (fed.config_dir / "configs" / f"{re_.FEDERATION_PROFILE}.json").read_text()
+    )
+    assert profile == {
+        "version": "1.0",
+        "authentication": {
+            "type": "oidc_federation",
+            "federation_rule_id": IDS["ANTHROPIC_FEDERATION_RULE_ID"],
+            "service_account_id": IDS["ANTHROPIC_SERVICE_ACCOUNT_ID"],
+            "identity_token": {"source": "file", "path": str(fed.token_path)},
+        },
+        "organization_id": IDS["ANTHROPIC_ORGANIZATION_ID"],
+        "workspace_id": IDS["ANTHROPIC_WORKSPACE_ID"],
+        "base_url": "https://api.anthropic.com",
+    }
+    assert REQUEST_TOKEN not in (fed.config_dir / "configs" / "evals.json").read_text()
+    runs = (re_.ROOT / "evals" / "runs").resolve()
+    for p in (fed.config_dir, fed.home, fed.token_path):
+        assert not p.resolve().is_relative_to(runs)
+        assert p.resolve().is_relative_to(tmp_path.resolve())
+    assert fed.config_dir.stat().st_mode & 0o077 == 0, "private: owner only"
+    assert fed.token_path.parent.stat().st_mode & 0o077 == 0
+    assert fed.home.is_dir() and not list(fed.home.iterdir()), "the agent's HOME starts empty"
+
+
+def test_the_agent_gets_a_private_home_the_config_folder_and_the_profile_only(tmp_path):
+    fed = federation_for(tmp_path)
+    assert fed.agent_env() == {
+        "HOME": str(fed.home),
+        "ANTHROPIC_CONFIG_DIR": str(fed.config_dir),
+        "ANTHROPIC_PROFILE": re_.FEDERATION_PROFILE,
+        "TMPDIR": "/tmp",  # inside the sandbox, a private temporary file system of the case
+    }
+    assert fed.home != Path.home()
+
+
+def test_the_federation_object_never_shows_the_request_token(tmp_path):
+    fed = federation_for(tmp_path)
+    assert REQUEST_TOKEN not in repr(fed) and REQUEST_TOKEN not in str(fed.agent_env())
+
+
+def test_an_identity_token_is_written_atomically_and_privately(tmp_path):
+    minter = Minter()
+    fed = federation_for(tmp_path, minter)
+    fed.write_identity_token()
+    assert fed.token_path.read_text() == identity_token(1)
+    assert fed.token_path.stat().st_mode & 0o777 == 0o600
+    fed.write_identity_token()
+    assert fed.token_path.read_text() == identity_token(2), "a new token each time, never reused"
+    assert [p.name for p in fed.token_path.parent.iterdir()] == [fed.token_path.name]
+    # what the fetcher got: the URL and request token from the environment, and the audience
+    assert minter.calls[0] == (REQUEST_URL, REQUEST_TOKEN, "https://api.anthropic.com")
+
+
+def test_a_replaced_token_is_never_seen_half_written(tmp_path):
+    fed = federation_for(tmp_path)
+    fed.write_identity_token()
+    seen = []
+    real_replace = os.replace
+
+    def look(src, dst):
+        seen.append(Path(dst).read_text())  # until the swap, readers still get the whole old one
+        real_replace(src, dst)
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(re_.os, "replace", look)
+        fed.write_identity_token()
+    assert seen == [identity_token(1)]
+
+
+@pytest.mark.parametrize("answer", ["", "not a token", "a.b", "a b.c.d", "a.b.c\nd", 7])
+def test_something_that_is_not_an_identity_token_is_not_written(tmp_path, answer):
+    fed = federation_for(tmp_path, lambda *a: answer)
+    with pytest.raises(re_.FederationError):
+        fed.write_identity_token()
+    assert not fed.token_path.exists()
+
+
+def test_the_token_request_asks_for_the_anthropic_audience_with_the_bearer_token():
+    seen = {}
+
+    class Answer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n=-1):
+            return json.dumps({"value": identity_token(9)}).encode()
+
+    def opener(request, timeout=None):
+        seen["url"], seen["auth"], seen["timeout"] = (
+            request.full_url,
+            request.get_header("Authorization"),
+            timeout,
+        )
+        return Answer()
+
+    got = re_.fetch_identity_token(
+        REQUEST_URL, REQUEST_TOKEN, "https://api.anthropic.com", opener=opener
+    )
+    assert got == identity_token(9)
+    assert seen["url"] == f"{REQUEST_URL}&audience=https%3A%2F%2Fapi.anthropic.com"
+    assert seen["auth"] == f"Bearer {REQUEST_TOKEN}"
+    assert 0 < seen["timeout"] <= 60
+
+
+def test_a_failed_token_request_says_what_failed_and_shows_no_secret():
+    def refused(request, timeout=None):
+        raise urllib.error.HTTPError(
+            request.full_url, 403, "no", {}, None
+        )  # body and headers are never read
+
+    with pytest.raises(re_.FederationError) as e:
+        re_.fetch_identity_token(REQUEST_URL, REQUEST_TOKEN, "aud", opener=refused)
+    assert "403" in str(e.value) and REQUEST_TOKEN not in str(e.value)
+
+    def unreachable(request, timeout=None):
+        raise urllib.error.URLError(OSError("name resolution failed"))
+
+    with pytest.raises(re_.FederationError) as e:
+        re_.fetch_identity_token(REQUEST_URL, REQUEST_TOKEN, "aud", opener=unreachable)
+    assert REQUEST_TOKEN not in str(e.value)
+
+
+def test_an_answer_that_is_not_json_with_a_value_is_refused():
+    for body in (b"", b"<html>", b'{"other": 1}', b'{"value": 5}', b"[]"):
+
+        class Answer:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n=-1, body=body):
+                return body
+
+        with pytest.raises(re_.FederationError) as e:
+            re_.fetch_identity_token(
+                REQUEST_URL, REQUEST_TOKEN, "aud", opener=lambda r, **k: Answer()
+            )
+        assert REQUEST_TOKEN not in str(e.value)
+
+
+def test_a_session_writes_a_token_first_refreshes_it_while_it_runs_and_stops(tmp_path):
+    import time
+
+    minter = Minter()
+    fed = federation_for(tmp_path, minter, interval=0.01)
+    with fed.session():
+        assert fed.token_path.read_text().startswith("eyJ"), "a fresh token before the case starts"
+        first = len(minter.calls)
+        deadline = time.time() + 10
+        while len(minter.calls) < first + 3 and time.time() < deadline:
+            time.sleep(0.005)
+        assert len(minter.calls) >= first + 3, "refreshed while the case runs"
+    after = len(minter.calls)
+    time.sleep(0.1)
+    assert len(minter.calls) == after, "no refresh after the case"
+    assert not fed.token_path.exists(), "no identity token is left behind"
+
+
+def test_a_session_does_not_start_without_a_first_token(tmp_path):
+    fed = federation_for(tmp_path, Minter(fail_from=1))
+    with pytest.raises(re_.FederationError, match="500"), fed.session():
+        pytest.fail("the case must not start without an identity token")
+
+
+def test_a_failed_refresh_is_retried_and_does_not_end_the_case(tmp_path, capsys):
+    import time
+
+    minter = Minter(fail_from=2)
+    fed = federation_for(tmp_path, minter, interval=0.01)
+    with fed.session():
+        deadline = time.time() + 10
+        while len(minter.calls) < 4 and time.time() < deadline:
+            time.sleep(0.005)
+        assert len(minter.calls) >= 4, "kept trying after the first failure"
+        assert fed.token_path.read_text() == identity_token(1)
+    err = capsys.readouterr().err
+    assert "500" in err and REQUEST_TOKEN not in err
+
+
+def test_the_refresh_interval_keeps_the_token_well_inside_its_five_minutes():
+    # an access token lives twice as long as the identity token it came from has left (at most 10
+    # minutes), and the next exchange reads the file again: a token that is at most this old
+    # leaves the access token 8 minutes
+    assert 0 < re_.IDENTITY_REFRESH_S <= 60
+    assert 2 * (300 - re_.IDENTITY_REFRESH_S) >= 480
+
+
+def test_the_agents_environment_in_federation_mode(tmp_path):
+    fed = federation_for(tmp_path)
+    base = {
+        "PATH": "/usr/bin",
+        "HOME": "/home/real",
+        "ANTHROPIC_API_KEY": "key-a",
+        "ANTHROPIC_AUTH_TOKEN": "token-a",
+        "ANTHROPIC_BASE_URL": "http://elsewhere",
+        "ANTHROPIC_CONFIG_DIR": "/home/real/.config/anthropic",
+        "ANTHROPIC_PROFILE": "other",
+        "CLAUDE_CODE_OAUTH_TOKEN": "oauth-a",
+        "CLAUDE_CONFIG_DIR": "/home/real/.claude",
+        **FED_ENVIRON,
+        "ACTIONS_RUNTIME_TOKEN": "runtime-a",
+        "ECMWF_SKILLS_CACHE": "/cache",
+    }
+    env = re_.case_env({}, a_scratch(tmp_path), base=base, federation=fed)
+    assert env["HOME"] == str(fed.home)
+    assert env["ANTHROPIC_CONFIG_DIR"] == str(fed.config_dir)
+    assert env["ANTHROPIC_PROFILE"] == re_.FEDERATION_PROFILE
+    assert env["ECMWF_SKILLS_CACHE"] == "/cache", "the rest of the allow list is unchanged"
+    names = {n.upper() for n in env}
+    assert {n for n in names if n.startswith(("ANTHROPIC_", "CLAUDE_", "ACTIONS_"))} == {
+        "ANTHROPIC_CONFIG_DIR",
+        "ANTHROPIC_PROFILE",
+    }
+    assert not {"key-a", "token-a", "oauth-a", "runtime-a", REQUEST_TOKEN} & set(env.values())
+
+
+def test_a_case_cannot_bring_a_login_back_in_federation_mode(tmp_path):
+    fed = federation_for(tmp_path)
+    case = {
+        "setup": {
+            "env": {
+                "ANTHROPIC_API_KEY": "from-case",
+                "CLAUDE_CODE_OAUTH_TOKEN": "from-case",
+                "HOME": "/x",
+            }
+        }
+    }
+    env = re_.case_env(case, a_scratch(tmp_path), base={"PATH": "/bin"}, federation=fed)
+    assert "from-case" not in env.values() and env["HOME"] == str(fed.home)
+
+
+def test_without_federation_the_agents_login_still_passes_through(tmp_path):
+    base = {"PATH": "/bin", "HOME": "/h", "ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_OAUTH_TOKEN": "o"}
+    env = re_.case_env({}, a_scratch(tmp_path), base=base)
+    assert env["ANTHROPIC_API_KEY"] == "k" and env["CLAUDE_CODE_OAUTH_TOKEN"] == "o"
+    assert env["HOME"] == "/h"
+
+
+def test_run_case_gives_a_federated_claude_a_fresh_token_and_the_filtered_environment(
+    monkeypatch, tmp_path
+):
+    seen = {}
+    fed = federation_for(tmp_path, Minter(), interval=3600)
+
+    def fake_run(cmd, **kw):
+        seen["cmd"], seen["env"] = cmd, kw["env"]
+        seen["token"] = fed.token_path.read_text()  # there while the agent runs
+        profile = Path(kw["env"]["ANTHROPIC_CONFIG_DIR"]) / "configs" / "evals.json"
+        seen["profile"] = json.loads(profile.read_text())
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(re_.subprocess, "run", fake_run)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "must-not-pass")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", REQUEST_TOKEN)
+    out = tmp_path / "out"
+    out.mkdir()
+    case = {"id": "c", "prompt": "hello", "expect": []}
+    r = re_.run_case("claude", case, out, None, 1, sandbox=a_sandbox(tmp_path), federation=fed)
+    assert seen["token"] == identity_token(1)
+    assert "--bare" not in seen["cmd"] and "--mcp-config" in seen["cmd"]
+    assert seen["env"]["ANTHROPIC_PROFILE"] == "evals" and seen["env"]["HOME"] == str(fed.home)
+    assert "ANTHROPIC_API_KEY" not in seen["env"]
+    assert not [n for n in seen["env"] if n.startswith("ACTIONS_")]
+    assert REQUEST_TOKEN not in json.dumps(seen["env"]) and REQUEST_TOKEN not in " ".join(
+        seen["cmd"]
+    )
+    assert r["error"] is None
+    assert not fed.token_path.exists(), "the token is gone once the case ended"
+
+
+def test_run_case_reports_an_error_not_a_failure_when_no_identity_token_can_be_had(
+    monkeypatch, tmp_path
+):
+    fed = federation_for(tmp_path, Minter(fail_from=1))
+
+    def never(*a, **k):
+        raise AssertionError("the agent must not start without an identity token")
+
+    monkeypatch.setattr(re_.subprocess, "run", never)
+    out = tmp_path / "out"
+    out.mkdir()
+    case = {"id": "c", "prompt": "hello", "expect": [{"kind": "final", "pattern": "x"}]}
+    r = re_.run_case("claude", case, out, None, 1, sandbox=a_sandbox(tmp_path), federation=fed)
+    assert r["error"] and "identity token" in r["error"] and r["passed"] is False
+
+
+def test_run_case_without_federation_is_unchanged(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"], seen["env"] = cmd, kw["env"]
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(re_.subprocess, "run", fake_run)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "local-key")
+    out = tmp_path / "out"
+    out.mkdir()
+    re_.run_case(
+        "claude",
+        {"id": "c", "prompt": "p", "expect": []},
+        out,
+        None,
+        1,
+        sandbox=a_sandbox(tmp_path),
+    )
+    assert seen["env"]["ANTHROPIC_API_KEY"] == "local-key"
+    assert "ANTHROPIC_PROFILE" not in seen["env"] and "--mcp-config" not in seen["cmd"]
+
+
+def test_incomplete_federation_settings_stop_main_before_the_sandbox_and_any_case(
+    monkeypatch, tmp_path, capsys
+):
+    started = []
+    monkeypatch.setattr(re_, "start_sandbox", lambda *a, **k: started.append(a))
+    monkeypatch.setattr(re_, "run_case", lambda *a, **k: started.append(a))
+    for name in list(FED_ENVIRON):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", IDS["ANTHROPIC_WORKSPACE_ID"])
+    assert re_.main(["--agent", "claude", "--case", "od-latest-run"]) == 2
+    err = capsys.readouterr().err
+    assert started == []
+    assert "ANTHROPIC_FEDERATION_RULE_ID" in err and "ACTIONS_ID_TOKEN_REQUEST_URL" in err
+    assert "refusing to run any case" in err
+
+
+def test_main_builds_the_federation_and_hands_it_to_the_sandbox_and_the_cases(
+    monkeypatch, tmp_path
+):
+    got = {}
+    for name, value in FED_ENVIRON.items():
+        monkeypatch.setenv(name, value)
+
+    def fake_start(folder, environ, federation=None):
+        got["start"] = federation
+        return a_sandbox(tmp_path)
+
+    def fake_run_all(a, cases, sandbox, federation=None):
+        got["run"] = federation
+        return 0
+
+    monkeypatch.setattr(re_, "start_sandbox", fake_start)
+    monkeypatch.setattr(re_, "run_all", fake_run_all)
+    assert re_.main(["--agent", "claude", "--case", "od-latest-run"]) == 0
+    assert got["start"] is not None and got["start"] is got["run"]
 
 
 def test_skill_used_through_a_shell_variable_is_detected():
@@ -1434,3 +1906,279 @@ def test_the_gh_shim_names_the_fake_with_its_config_and_log(tmp_path):
     assert shim.startswith("#!/bin/sh\nexec ")
     assert "fake_gh.py" in shim and "--config" in shim and str(fakes.gh_log) in shim
     assert sys.executable in shim
+
+
+# --- children the runner starts outside the sandbox get a filtered environment -------------------
+
+POISON = {
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "poison-request-token",
+    "ACTIONS_ID_TOKEN_REQUEST_URL": "https://pipelines.example/poison",
+    "ACTIONS_RUNTIME_TOKEN": "poison-runtime",
+    "ANTHROPIC_API_KEY": "poison-key",
+    "ANTHROPIC_AUTH_TOKEN": "poison-auth",
+    "ANTHROPIC_FEDERATION_RULE_ID": "fdrl_poison",
+    "CLAUDE_CODE_OAUTH_TOKEN": "poison-oauth",
+    "GITHUB_TOKEN": "poison-github",
+    "GH_TOKEN": "poison-gh",
+    "JIRA_PAT": "poison-jira",
+    "AWS_SECRET_ACCESS_KEY": "poison-aws",
+}
+
+
+def test_a_child_environment_keeps_the_basics_and_nothing_with_a_credential():
+    base = {
+        "PATH": "/bin",
+        "HOME": "/h",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C",
+        "TMPDIR": "/t",
+        "TZ": "UTC",
+        **POISON,
+    }
+    env = re_.child_env(base)
+    assert env == {k: v for k, v in base.items() if k not in POISON}
+    assert not set(POISON.values()) & set(env.values())
+    assert "PATH" in re_.child_env()  # from the process environment when none is given
+
+
+def test_the_fake_jira_is_started_with_a_filtered_environment(monkeypatch, tmp_path):
+    for name, value in POISON.items():
+        monkeypatch.setenv(name, value)
+    seen = {}
+
+    def popen(cmd, **kw):
+        seen.update(kw)
+        raise OSError("stop here")
+
+    monkeypatch.setattr(re_.subprocess, "Popen", popen)
+    case = {"setup": {"fakes": {"jira": {}}}}
+    with pytest.raises(OSError, match="stop here"):
+        re_.FakeServices(case, tmp_path, "c").start()
+    assert "env" in seen and not set(POISON) & set(seen["env"])
+    assert not set(POISON.values()) & set(seen["env"].values())
+
+
+def test_the_real_fake_jira_starts_and_never_sees_a_credential(monkeypatch, tmp_path):
+    for name, value in POISON.items():
+        monkeypatch.setenv(name, value)
+    script = tmp_path / "env_probe.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "print('FAKE_JIRA_URL=http://127.0.0.1:1', flush=True)\n"
+        "json.dump(sorted(os.environ), open(sys.argv[sys.argv.index('--log') + 1], 'w'))\n"
+        "import time; time.sleep(60)\n"
+    )
+    case = {"setup": {"fakes": {"jira": {}}}}
+    with re_.FakeServices(case, tmp_path, "c", jira_script=script) as fakes:
+        assert fakes.jira_url == "http://127.0.0.1:1"
+        import time
+
+        deadline = time.time() + 10
+        while not fakes.jira_log.read_text() and time.time() < deadline:
+            time.sleep(0.01)
+        names = json.loads(fakes.jira_log.read_text())
+    assert "PATH" in names
+    assert not set(POISON) & set(names)
+
+
+def test_the_login_shell_search_runs_with_a_filtered_environment():
+    seen = {}
+
+    def run(cmd, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    environ = {"PATH": os.environ["PATH"], **POISON}
+    assert re_.login_shell_gh(environ, run) is None
+    assert not set(POISON) & set(seen["env"])
+    assert "PATH" in seen["env"]
+
+
+def test_no_process_the_runner_starts_inherits_its_environment():
+    # every call that starts a process names its environment: a missing `env=` would hand the
+    # child the runner's own (the request token among it)
+    import ast
+
+    tree = ast.parse((Path(re_.__file__)).read_text())
+    starts = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        named = isinstance(f, ast.Attribute) and f.attr in ("run", "Popen", "check_output")
+        named = named and isinstance(f.value, ast.Name) and f.value.id == "subprocess"
+        injected = isinstance(f, ast.Name) and f.id == "run"
+        if named or injected:
+            starts.append((node.lineno, any(k.arg == "env" for k in node.keywords)))
+    assert starts, "no process start found: the check looks at the wrong thing"
+    assert [line for line, has_env in starts if not has_env] == []
+
+
+# --- a stopped session never publishes another token ---------------------------------------------
+
+
+def refreshers():
+    import threading
+
+    return [t for t in threading.enumerate() if t.name == "federation-refresh"]
+
+
+def test_a_refresh_that_outlasts_its_session_never_publishes_a_token(tmp_path):
+    import threading
+
+    in_flight, release = threading.Event(), threading.Event()
+    calls = []
+
+    def fetch(url, request_token, audience):
+        calls.append(1)
+        if len(calls) >= 2:  # the refresh: stuck at the token service
+            in_flight.set()
+            release.wait(10)
+        return identity_token(len(calls))
+
+    fed = re_.federation_from_environ(
+        FED_ENVIRON, tmp_path / "f", "claude", fetch=fetch, interval=0.01, join_timeout=0.05
+    )
+    with fed.session():
+        assert in_flight.wait(10)
+    assert not fed.token_path.exists()
+    release.set()  # the stuck refresh now gets its token
+    for t in refreshers():
+        t.join(10)
+    assert not refreshers()
+    assert not fed.token_path.exists(), "a stopped session left a token behind"
+    assert not [p.name for p in fed.token_path.parent.iterdir()], "and no half-written file"
+
+
+def test_a_new_session_after_a_stuck_one_still_gets_its_token(tmp_path):
+    import threading
+
+    gate, release = threading.Event(), threading.Event()
+    calls = []
+
+    def fetch(url, request_token, audience):
+        calls.append(1)
+        if len(calls) == 2:
+            gate.set()
+            release.wait(10)
+        return identity_token(len(calls))
+
+    fed = re_.federation_from_environ(
+        FED_ENVIRON, tmp_path / "f", "claude", fetch=fetch, interval=0.01, join_timeout=0.05
+    )
+    with fed.session():
+        assert gate.wait(10)
+    release.set()
+    for t in refreshers():
+        t.join(10)
+    with fed.session():
+        assert fed.token_path.exists()
+    assert not fed.token_path.exists()
+
+
+def test_a_stopped_session_publishes_nothing_even_when_asked_directly(tmp_path):
+    fed = federation_for(tmp_path)
+    with fed.session() as session:
+        generation = session.generation
+    assert fed.write_identity_token(generation) is False
+    assert not fed.token_path.exists()
+    assert fed.write_identity_token() is True, "a direct write outside a session still works"
+
+
+# --- federation: the agent's caches and directories are its own ----------------------------------
+
+
+def test_federation_drops_the_callers_cache_and_xdg_directories(tmp_path):
+    fed = federation_for(tmp_path)
+    base = {
+        "PATH": "/usr/bin",
+        "UV_CACHE_DIR": "/runner/_temp/setup-uv-cache",
+        "UV_NO_PROGRESS": "1",
+        "XDG_CACHE_HOME": "/home/real/.cache",
+        "XDG_CONFIG_HOME": "/home/real/.config",
+        "XDG_DATA_HOME": "/home/real/.local/share",
+        "XDG_STATE_HOME": "/home/real/.local/state",
+        "XDG_RUNTIME_DIR": "/run/user/1000",
+        "TMPDIR": "/home/real/tmp",
+    }
+    env = re_.case_env({}, a_scratch(tmp_path), base=base, federation=fed)
+    gone = {"UV_CACHE_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"}
+    assert not gone & set(env), "they would point the agent at, and write into, the runner's own"
+    assert env["UV_NO_PROGRESS"] == "1" and env["XDG_RUNTIME_DIR"] == "/run/user/1000"
+    assert env["TMPDIR"] == "/tmp", "the case's private temporary folder, not the caller's"
+    plain = re_.case_env({}, a_scratch(tmp_path), base=base)
+    assert gone <= set(plain), "without federation they pass as before"
+
+
+def read_only_sandbox(tmp_path):
+    return re_.Sandbox("bwrap", tmp_path / "home", tmp_path / "hosts", {}, read_only=True)
+
+
+def writable_binds(cmd):
+    split = cmd.index("--")
+    args = cmd[:split]
+    return {args[i + 1] for i, a in enumerate(args) if a == "--bind" and args[i + 1] == args[i + 2]}
+
+
+def test_run_case_gives_a_read_only_sandbox_only_what_the_agent_needs_to_write(monkeypatch, arena):
+    # `arena`: the folders the run makes are under /tmp in one layout and elsewhere in the other
+    monkeypatch.setattr(re_.tempfile, "tempdir", str(arena))
+    seen = {}
+    fed = re_.federation_from_environ(
+        FED_ENVIRON, arena / "federation", "claude", fetch=Minter(), interval=3600
+    )
+    data, mir = arena / "cache" / "data", arena / "cache" / "mir"
+    monkeypatch.setenv("ECMWF_SKILLS_CACHE", str(data))
+    monkeypatch.setenv("MIR_CACHE_PATH", str(mir))
+    monkeypatch.setenv("TMPDIR", "/home/real/tmp")
+
+    def fake_run(cmd, **kw):
+        seen["cmd"], seen["env"] = cmd, kw["env"]
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(re_.subprocess, "run", fake_run)
+    out = arena / "out"
+    out.mkdir()
+    box = read_only_sandbox(arena)
+    case = {"id": "c", "prompt": "hello", "expect": [], "setup": {"fakes": {"gh": {}}}}
+    re_.run_case("claude", case, out, None, 1, sandbox=box, federation=fed)
+    cmd = seen["cmd"]
+    wd = Path(cmd[cmd.index("--chdir") + 1])
+    binds = writable_binds(cmd)
+    assert wd.parent == arena, "the case's folders were made where this test allocated them"
+    assert str(wd) in binds, "the case's working folder"
+    assert str(fed.folder) in binds, "the private HOME, the configuration folder"
+    assert str(data) in binds and str(mir) in binds, "the caches of the data cases"
+    assert str(out / "c.claude.1.gh.jsonl") in binds, "the fake gh's log, appended to from inside"
+    assert not {str(re_.ROOT), str(out), str(Path.home())} & binds
+    assert data.is_dir() and mir.is_dir(), "created, or the bind would have no source"
+    # the plugin copy is private and writable (agents write files beside the scripts they run)
+    plugin_dirs = [b for b in binds if "ecmwf-eval-plugin-" in b]
+    assert len(plugin_dirs) == 1
+    # the host's temporary folders are never bound: each case has empty private ones, and the
+    # agent's TMPDIR points into them whatever the caller's was
+    assert not {"/tmp", "/var/tmp", "/run", "/var/run"} & binds
+    assert seen["env"]["TMPDIR"] == "/tmp"
+    args = cmd[: cmd.index("--")]
+    assert ("--tmpfs", "/tmp") in list(itertools.pairwise(args))
+
+
+def test_run_case_leaves_a_writable_sandbox_as_it_was(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(re_.subprocess, "run", fake_run)
+    out = tmp_path / "out"
+    out.mkdir()
+    re_.run_case(
+        "claude",
+        {"id": "c", "prompt": "p", "expect": []},
+        out,
+        None,
+        1,
+        sandbox=a_sandbox(tmp_path),
+    )
+    assert writable_binds(seen["cmd"]) == {"/"}

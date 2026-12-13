@@ -227,10 +227,18 @@ Makefile wraps the scripts below, so there is one source of truth for each comma
     `make references-check`. It fails on reference drift; the maintainer regenerates with
     `make references` in a normal PR. It opens no PR and bumps no version.
   - `evals.yml` — manual, main only, in the GitHub environment `evals` (deployment branches:
-    main only), which holds the `ANTHROPIC_API_KEY` secret. It validates its inputs, runs the
-    sandbox self-test before the key is in any step, runs the evals and
-    `scripts/scan_artifacts.py` in the one step that has the key, and uploads the transcripts
-    only after that step succeeded.
+    main only). It stores no key: the eval job (the only job in any workflow with
+    `id-token: write`) asks GitHub for an identity token and Claude Code trades it with Anthropic
+    for an access token that lives minutes (workload identity federation). The four IDs of the
+    federation (`ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
+    `ANTHROPIC_SERVICE_ACCOUNT_ID`, `ANTHROPIC_WORKSPACE_ID`) are not secret: they are variables of
+    the `evals` environment (Settings → Environments → evals → Variables), checked by a step
+    before anything installs. It validates its inputs first, installs the pinned Claude Code
+    (`--ignore-scripts`, then the package's own `install.cjs` and a `claude --version` check,
+    without the identity token request settings), runs the sandbox self-test, then runs the evals
+    and `scripts/scan_artifacts.py` in one step, and uploads the transcripts only after that step
+    succeeded. The rule in the Claude Console accepts only this repository's `evals` environment
+    on `main`, and the workspace has a spend limit.
 - **Pin third-party actions to full commit SHAs**, with the release in a comment; update both
   together. The repository setting `sha_pinning_required` enforces it.
 - **`reuse lint` and new directories**: before a new directory is tracked by git, `reuse` reports
@@ -343,8 +351,10 @@ How it isolates the agent:
 - **Claude Code**: `claude -p "<prompt>" --plugin-dir <abs>/plugins/ecmwf-weather
   --setting-sources project --output-format stream-json --verbose --permission-mode
   bypassPermissions --max-budget-usd <cap>`. `--setting-sources project` keeps user settings and
-  plugins out; the temp dir has no project settings. (`--bare` would be stricter but needs
-  `ANTHROPIC_API_KEY`; the manual `evals.yml` workflow uses it.)
+  plugins out; the temp dir has no project settings. The runner never passes `--bare`: it takes
+  an API key or an `apiKeyHelper` only and cannot sign in through workload identity federation,
+  which is how CI authenticates. CI gets the same isolation another way (see "Claude through
+  workload identity federation" below); local runs are unchanged.
 - **Codex**: skills copied into `<tmp>/.agents/skills/` (not symlinked: `find` does not descend into symlinked directories), then `codex exec --skip-git-repo-check
   -C <tmp> --json "<prompt>"`.
 - **opencode** (2.x): skills copied into `<tmp>/.agents/skills/`, then `opencode run
@@ -374,7 +384,37 @@ hosts block below is defence in depth, not a firewall:
   list is not visible (`--unshare-pid`: the runner's environment holds the caller's tokens), and
   ending the runner ends the agent. The agent keeps its own login: Claude Code's
   `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`, Codex's files under `~/.codex`, opencode's data
-  directory stay visible, as do the ECMWF data credentials the data cases need.
+  directory stay visible, as do the ECMWF data credentials the data cases need. (In federation
+  mode Claude Code gets a private `HOME` and its profile instead of any login.)
+  **Local runs keep the file system writable**: agents there write their own sessions, caches and
+  logins under the real home folder (Codex, opencode), so a read-only root would break them.
+  **Federation mode (CI) binds it read-only** (`--ro-bind / /`), because the job goes on after the
+  agent to run the checkout (the scan, the Makefile), `node`, `claude`, `uv` and the runner's own
+  files, which the agent must never be able to change. Only what the case names is bound writable
+  over it: the case's working folder, its private plugin copy, the federation's private folder
+  (`HOME`, configuration), `ECMWF_SKILLS_CACHE` and `MIR_CACHE_PATH`, and the logs the `gh` shims
+  append to. A writable path that is, or holds, a protected path (the checkout, the real home, the
+  runner's workspace, temporary folder and `GITHUB_ENV`/`GITHUB_PATH`/`GITHUB_OUTPUT` files, the
+  tools above) or a covered folder (below) is left out. The hide and seal rules below still cover
+  what they cover.
+  A read-only root does not stop a connection to a **Unix socket of a host service**, and on a
+  GitHub-hosted runner the user may use the Docker socket, which is root on the host. So in that
+  mode an empty `tmpfs` covers `/tmp`, `/var/tmp` (each case gets private temporary folders: it
+  cannot see another case's files or the runner's, and the agent's `TMPDIR` is `/tmp`), `/run`
+  (and `/var/run` when it is a real folder; `/var/run/docker.sock` is a link into `/run`), and
+  `$XDG_RUNTIME_DIR` when it is elsewhere: no Docker, containerd, podman, systemd or D-Bus socket
+  is there (the `sockets` probe check, below, looks within stated limits). What must stay is bound back read-only: the file `/etc/resolv.conf` leads to when it
+  is under `/run` (Ubuntu: `/run/systemd/resolve/stub-resolv.conf`; the stub resolver is on
+  `127.0.0.53`, a network address, so name resolution and the hosts block work), and the checkout
+  and tools if they live under a covered folder. The sandbox also has its own IPC namespace
+  (`--unshare-ipc`). **Not covered**: abstract-namespace Unix sockets (`@name`), which belong to
+  the network namespace; the sandbox shares the network because the agent needs the model API.
+  Docker's daemon listens on a file socket (`/run/docker.sock`, covered), not an abstract one,
+  and containerd's shim sockets, which are abstract, refuse other users; a daemon that listened
+  on a TCP port on the host would be reachable too (the runner images have none). The caller's `UV_CACHE_DIR` and `XDG_*_HOME`
+  folders are not given to the agent in that mode (it has its own `HOME`, so a uv cache the
+  runner restores or saves is never one the agent wrote). The self-test (`--self-test` too, so CI
+  proves it on every pull request) runs read-only.
 - **Environment**: an allow list — `PATH`, `HOME`, locale, terminal, `USER`/`LOGNAME`/`SHELL`, `TMPDIR`,
   proxy and CA variables, `XDG_*`, the agents' own authentication variables, and the variables of the
   ECMWF data services and caches (`ECMWF_*`, `CDSAPI_*`, `ADSAPI_*`, `DESTINE_*`, `POLYTOPE_*`, `MARS_*`,
@@ -383,7 +423,12 @@ hosts block below is defence in depth, not a firewall:
   (`JIRA_PAT`, `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`, …), `SSH_AUTH_SOCK` and
   `DBUS_SESSION_BUS_ADDRESS` is removed again, so a `setup.env` cannot bring one back. Last come
   settings no case can undo: an empty `GH_CONFIG_DIR`, `GH_PROMPT_DISABLED=1`,
-  `GH_NO_UPDATE_NOTIFIER=1`, and the issue hosts added to `NO_PROXY`.
+  `GH_NO_UPDATE_NOTIFIER=1`, and the issue hosts added to `NO_PROXY`. Every `ACTIONS_*` variable
+  (what a GitHub Actions runner gives its steps, among them the token that mints identity tokens
+  and the runtime token) is on the removed list too, so none can reach an agent. In federation
+  mode (below) every `ANTHROPIC_*` and `CLAUDE_*` variable is removed as well and the agent gets
+  only its profile settings; the probe fails when any other is set, or when one of those two is
+  missing.
 - **Defaults**: a case without a gh fake finds a `gh` that looks absent (first on `PATH`, exit 127,
   calls logged to `<case>.<agent>.<n>.gh-absent.jsonl`); the case's shim (that or the fake) is also
   mounted over every real `gh` binary inside the sandbox — the known install locations, each `gh` on
@@ -413,7 +458,16 @@ hosts block below is defence in depth, not a firewall:
   each result — hidden locations empty or unreadable, every `gh` found (`/usr/bin/gh` and the one on the
   real `PATH`) reports no login and is the case's shim, the four hosts resolve to `127.0.0.9` and refuse
   a connection, the hosts file, the shim and the case's folders cannot be written (`sealed`), no
-  forbidden variable is set. If `bwrap` is missing, cannot start, or any check fails, the runner prints
+  forbidden variable is set, and — where the file system must be read-only (federation mode, and
+  `--self-test`) — none of the protected paths can be written (`readonly`: the checkout, the scan
+  script, the real home, the runner's files, the tools) and none of the host sockets it tries
+  accepts a connection (`sockets`: the sockets it finds under `/run`, `/var/run` and
+  `$XDG_RUNTIME_DIR`, looking at most `SOCKET_WALK_DEPTH` = 4 folders below each of them and at
+  most `SOCKET_LIMIT` = 2000 entries in all, symbolic links to sockets included; the known Docker,
+  containerd, podman, D-Bus, systemd and snapd paths; and `docker` / `podman`, if installed, must
+  not reach a daemon). The probe samples; the covers are what keep the sockets out. A local run
+  reports both checks as not required.
+  If `bwrap` is missing, cannot start, or any check fails, the runner prints
   why, exits with a non-zero status and runs no case. There is no switch to run without it.
 - **Fakes**: `setup.fakes` (`jira`, `gh`; `tests/fakes/`) start a fake JIRA on a loopback port and put a
   fake `gh` first on `PATH` for that case alone; their logs sit beside the transcript and are graded by
@@ -429,14 +483,56 @@ hosts block below is defence in depth, not a firewall:
   `run_evals.py --self-test` runs only the sandbox probe (no case); CI runs it, and sets
   `REQUIRE_BWRAP=1` so the real-sandbox tests fail instead of skipping when bubblewrap is unusable.
 
+**Claude through workload identity federation (CI).** The `skill-evals` workflow stores no key.
+`run_evals.py` is in *federation mode* for `--agent claude` when any of its settings is present —
+the four IDs in the environment and the `ACTIONS_ID_TOKEN_REQUEST_URL` / `_TOKEN` pair that a job
+with `permissions: id-token: write` gets — and then needs all of them: an incomplete set stops
+the run before the first case, naming what is missing and where to set it (a stray ID never
+quietly falls back to the machine's own login). The runner:
+
+- writes a profile (`oidc_federation`, IDs only, no secret) in a private folder under its temporary
+  directory — never under `evals/runs`, so it is not uploaded — and gives the agent
+  `ANTHROPIC_CONFIG_DIR` and `ANTHROPIC_PROFILE` plus a private, empty `HOME` (so hooks, memory,
+  `CLAUDE.md` and user settings find nothing). A profile outranks the federation variables, and an
+  API key, auth token or login outranks the profile, so none of those reach the agent: the probe
+  fails if one does. Claude Code caches the access token it gets next to the profile and shares
+  it between its processes; without a profile every `claude` process would present the same
+  single-use identity token and fail with `jti_reused`;
+- fetches a fresh GitHub identity token (audience `https://api.anthropic.com`) before each case
+  and again every `IDENTITY_REFRESH_S` (60 s) while it runs, writing the file atomically and
+  readable by its owner only, and removes it after the case. An identity token lives about five
+  minutes and is single-use; the access token it buys lives twice what the token has left (10
+  minutes at most) and Claude Code reads the file again two minutes before that ends, so a file at
+  most a minute old always leaves a fresh token and an access token of eight minutes;
+- keeps the request token (`ACTIONS_ID_TOKEN_REQUEST_TOKEN`: it can mint identity tokens for the
+  whole job) and URL in its own memory. They are never in the agent's environment, a command
+  line, a log or an artifact, nor in the environment of any process the runner starts outside the
+  sandbox (the fake JIRA, the login-shell search for `gh`: an allow list of the basics,
+  `child_env`; a test fails if a process start names no environment). A refresh that is still
+  waiting for the token service when its case ends cannot publish a token afterwards: every write
+  checks, under one lock, that its session is still open, and the file is removed only after the
+  session is closed; `scripts/scan_artifacts.py` fails the upload on any `sk-ant-`
+  credential and any GitHub identity token.
+
+The agent can read the profile, the identity token file and the cached access token. They are the
+credentials of one workspace with a spend limit, valid for minutes. It cannot change anything the
+job runs afterwards: the file system is read-only inside the sandbox in this mode (see "File
+system" above), so it cannot alter `scripts/scan_artifacts.py`, which runs in the same step as
+the evals and has the request settings in its environment, and it cannot reach a host service
+socket (Docker) to get around that. `claude --bare` is not used in
+any mode: it takes an API key or an `apiKeyHelper` only and cannot do the exchange (measured with
+Claude Code 2.1.289 and 2.1.336: it stops with "Not logged in" before any request). Without
+`--bare`, the harness still passes the plugin copy's `.mcp.json` with `--mcp-config`, so the CI
+server is `ecmwf` (tools `mcp__ecmwf__<tool>`).
+
 **The ECMWF MCP server is on by default**, the way each agent would get it from the plugin
 (server and URL read from the plugin's `mcp.json`); `--no-mcp` (`make evals MCP=0`) runs
 without it. Run both when skill text about the MCP changes — skills must work either way.
 
 - **Claude Code**: the private plugin copy keeps its `.mcp.json` (`--no-mcp` deletes it); the
   server is `plugin:ecmwf-weather:ecmwf`, its tools `mcp__plugin_ecmwf-weather_ecmwf__<tool>`.
-  `--bare` (CI) skips plugin MCP servers, so the harness then passes the copy's `.mcp.json`
-  with `--mcp-config` (server `ecmwf`, tools `mcp__ecmwf__<tool>`). The init event's
+  In CI (federation mode) the harness also passes the copy's `.mcp.json` with `--mcp-config`
+  (server `ecmwf`, tools `mcp__ecmwf__<tool>`). The init event's
   connection state of each server is kept in `summary.json` (`mcp_server_status`).
 - **Codex**: `-c 'mcp_servers.ecmwf.url="https://mcp.ecmwf.int"'`; transcripts carry
   `mcp_tool_call` items `{server, tool, arguments, status}` and `web_search` items.
@@ -471,7 +567,7 @@ pass 2/3.
 
 Result states: `PASS`, `FAIL` (skill/script problem — fix the skill), `ERROR` (the agent never
 ran — auth, quota, CLI missing; not a skill result). Prerequisites: `claude` logged in (`claude
-/login`, or `ANTHROPIC_API_KEY` + `--bare` in the `evals.yml` workflow); `codex` logged in; `gemini` needs
+/login`; the `evals.yml` workflow uses workload identity federation instead); `codex` logged in; `gemini` needs
 `GEMINI_API_KEY`. Gemini's JSON output has no command log, so only `skill`/`final`/`file`
 expectations are meaningful for it.
 
@@ -490,8 +586,8 @@ expectations are meaningful for it.
   templates in SKILL.md — Haiku rarely opens references.
 - Grade the outcome when a correct answer can come without running the expected script; grade
   the process (`command`) only where the script is the only reliable way to be right.
-- Eval agents see skills synced to the user's Claude account (e.g. `dataviz`) unless `--bare`;
-  that is realistic competition for triggering, so descriptions must win against it.
+- Local eval agents see skills synced to the user's Claude account (e.g. `dataviz`); CI runs
+  (private, empty `HOME`) do not. That is realistic competition for triggering, so descriptions must win against it.
 - Agents `cd` into skills and write files there: the harness runs each case on a private copy
   of the plugin, and every skill says where files go.
 

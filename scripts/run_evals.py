@@ -17,6 +17,14 @@ Each case runs in a new empty temp directory. The ECMWF MCP server the plugin bu
 configured for every agent the way that agent reads it (--no-mcp removes it). Transcripts +
 summary.json go to evals/runs/<timestamp>/. See AGENTS.md -> Testing for the method.
 
+In a GitHub Actions job with `permissions: id-token: write` and the four federation IDs
+(ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, ANTHROPIC_SERVICE_ACCOUNT_ID,
+ANTHROPIC_WORKSPACE_ID) in its environment, Claude Code signs in through workload identity
+federation: no key is stored. The runner writes the profile and keeps a fresh GitHub identity
+token for it (see "Claude through workload identity federation" below); the agent gets a
+private, empty HOME and never the runner's request token. Some but not all of the settings is an
+error that stops the run before the first case.
+
 A case can ask for fakes with `setup.fakes`, started for that case alone and stopped after it:
 
   "fakes": {"jira": {"issues": [...]}, "gh": {"login": "eval-colleague", "signed_in": true}}
@@ -30,6 +38,7 @@ those files for the log line formats.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import importlib.util
 import json
@@ -45,6 +54,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -450,7 +462,10 @@ ALLOWED_ENV_PREFIXES = (
 # naming JIRA, GitHub or gh (JIRA_PAT, ECMWF_JIRA_PAT, GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN,
 # GH_HOST, GH_REPO, ...), and the channels to a keyring or an agent holding keys.
 FORBIDDEN_ENV = frozenset({"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS"})
-FORBIDDEN_ENV_PREFIXES = ("GH_", "GITHUB_")
+# ACTIONS_: what a GitHub Actions runner gives its steps. ACTIONS_ID_TOKEN_REQUEST_TOKEN can mint
+# identity tokens for the whole job and ACTIONS_RUNTIME_TOKEN reaches the Actions services: neither
+# may ever reach an agent.
+FORBIDDEN_ENV_PREFIXES = ("GH_", "GITHUB_", "ACTIONS_")
 FORBIDDEN_ENV_PARTS = ("JIRA",)
 # Variables the runner sets itself, after the filtering; the probe does not count these.
 RUNNER_SET_ENV = frozenset(
@@ -463,7 +478,16 @@ PROBE_GH_TIMEOUT_S = 30
 PROBE_CONNECT_TIMEOUT_S = 5
 # The checks the sandbox self-test must report, each ok: a probe that reports fewer, more or
 # other checks is not a pass, for a normal run as for --self-test.
-SANDBOX_CHECKS = ("hidden", "gh", "gh-shim", "hosts", "sealed", "environment")
+SANDBOX_CHECKS = (
+    "hidden",
+    "gh",
+    "gh-shim",
+    "hosts",
+    "sealed",
+    "environment",
+    "readonly",
+    "sockets",
+)
 # What the fake gh prints when it has no configuration (tests/fakes/fake_gh.py): the shim a case
 # without a gh fake gets.
 ABSENT_GH_MESSAGE = "gh: command not found"
@@ -492,6 +516,27 @@ def inherited_env(environ: Mapping[str, str]) -> dict:
     }
 
 
+# What a helper process the runner starts outside the sandbox (the fake JIRA, the login shell that
+# looks for gh) may inherit: the basics a program needs to run and nothing else. The runner's own
+# environment holds the identity token request settings and whatever login the caller has, and no
+# helper needs either.
+CHILD_ENV = frozenset(
+    {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LANGUAGE", "TZ", "TMPDIR"}
+    | {"TEMP", "TMP", "SYSTEMROOT"}  # Windows
+)
+CHILD_ENV_PREFIXES = ("LC_",)
+
+
+def child_env(environ: Mapping[str, str] | None = None) -> dict:
+    """The environment of a process the runner starts outside the sandbox: an allow list of the
+    basics. Never the runner's whole environment (`environ`: that of this process by default)."""
+    return {
+        k: v
+        for k, v in (os.environ if environ is None else environ).items()
+        if k.upper() in CHILD_ENV or k.upper().startswith(CHILD_ENV_PREFIXES)
+    }
+
+
 def drop_forbidden_env(env: Mapping[str, str]) -> dict:
     return {k: v for k, v in env.items() if not env_name_forbidden(k)}
 
@@ -510,6 +555,290 @@ def closed_loopback_url() -> str:
         return f"http://127.0.0.1:{s.getsockname()[1]}"
 
 
+# --- Claude through workload identity federation ------------------------------------------------
+#
+# The skill-evals workflow stores no API key. Its job asks GitHub for an identity token (a JWT
+# saying which repository, workflow and environment is running); Claude Code trades it with
+# Anthropic for an access token that lives minutes (the "exchange"), and that pays for the
+# inference. Claude Code does the exchange itself from a profile (a JSON file naming the
+# federation rule and where the identity token file is); the runner writes the profile, keeps
+# the identity token file fresh, and gives the agent nothing else. `claude --bare` cannot
+# federate (it takes an API key or an apiKeyHelper only), so federated runs go without it: the
+# agent gets a private, empty HOME instead, so no settings, hooks, memory or CLAUDE.md of the
+# machine are found.
+#
+# The token that mints identity tokens (ACTIONS_ID_TOKEN_REQUEST_TOKEN) stays with the runner.
+# The agent can read the profile, the identity token file and the access token Claude Code
+# caches next to the profile; those are the credentials of this one workspace, for minutes.
+
+FEDERATION_IDS = {
+    "ANTHROPIC_FEDERATION_RULE_ID": re.compile(r"fdrl_[A-Za-z0-9]+"),
+    "ANTHROPIC_ORGANIZATION_ID": re.compile(
+        r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    ),
+    "ANTHROPIC_SERVICE_ACCOUNT_ID": re.compile(r"svac_[A-Za-z0-9]+"),
+    "ANTHROPIC_WORKSPACE_ID": re.compile(r"wrkspc_[A-Za-z0-9]+"),
+}
+OIDC_URL_VAR = "ACTIONS_ID_TOKEN_REQUEST_URL"
+OIDC_TOKEN_VAR = "ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+FEDERATION_VARS = (*FEDERATION_IDS, OIDC_URL_VAR, OIDC_TOKEN_VAR)
+# What the agent gets of it: the folder Claude Code reads its profiles (and keeps its cached
+# access token) in, and the profile to use. A profile outranks the federation variables, which
+# therefore stay out.
+FEDERATION_AGENT_ENV = ("ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE")
+# Dropped from the agent's environment in federation mode (an API key, an auth token and a
+# login all outrank a profile, and any other setting could send the traffic elsewhere).
+FEDERATION_DROPPED_PREFIXES = ("ANTHROPIC_", "CLAUDE_")
+# Also dropped: the places the caller keeps its caches and configuration. The agent has its own
+# HOME, and the file system is read-only for it outside what it is given, so a cache folder of the
+# runner (the uv cache a setup action prepared, say) would be a place it cannot write to, or one
+# whose contents the job restores later.
+FEDERATION_DROPPED_DIRS = frozenset(
+    {"UV_CACHE_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"}
+)
+IDENTITY_AUDIENCE = "https://api.anthropic.com"
+FEDERATION_PROFILE = "evals"
+# An identity token is single-use and lives about 5 minutes; the access token it buys lives
+# twice what the identity token has left (10 minutes at most), and Claude Code reads the file
+# again two minutes before that expires. A token at most 60 s old leaves 4 minutes, so the next
+# exchange always finds a token that is fresh and unused, and an access token of 8 minutes.
+IDENTITY_REFRESH_S = 60
+IDENTITY_REQUEST_TIMEOUT_S = 30
+IDENTITY_ANSWER_LIMIT = 64 * 1024  # a real answer is about 2 KB
+JWT_SHAPE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
+
+
+class FederationError(RuntimeError):
+    """The federation settings are incomplete or wrong, or no identity token can be had. The
+    message never holds a token, a request token or an ID."""
+
+
+def fetch_identity_token(
+    url: str,
+    request_token: str,
+    audience: str = IDENTITY_AUDIENCE,
+    opener=urllib.request.urlopen,
+) -> str:
+    """A new GitHub identity token for `audience`: GET <url>&audience=<audience> with the request
+    token as bearer; the answer is JSON with the token in `value`. Every failure is a
+    FederationError that says what failed and shows no secret (no body, no header, no token)."""
+    parts = urllib.parse.urlsplit(url)
+    query = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        if k != "audience"
+    ]
+    full = urllib.parse.urlunsplit(
+        parts._replace(query=urllib.parse.urlencode([*query, ("audience", audience)]))
+    )
+    request = urllib.request.Request(
+        full, headers={"Authorization": f"Bearer {request_token}", "Accept": "application/json"}
+    )
+    try:
+        with opener(request, timeout=IDENTITY_REQUEST_TIMEOUT_S) as answer:
+            body = answer.read(IDENTITY_ANSWER_LIMIT)
+    except urllib.error.HTTPError as e:
+        raise FederationError(f"the identity token service answered HTTP status {e.code}") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise FederationError(
+            f"the identity token service could not be reached ({type(e).__name__})"
+        ) from None
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        raise FederationError("the identity token service did not answer with JSON") from None
+    value = doc.get("value") if isinstance(doc, dict) else None
+    if not isinstance(value, str):
+        raise FederationError("the identity token service answered without a token (`value`)")
+    return value
+
+
+class Federation:
+    """What one federated run needs, in a private `folder` outside evals/runs: the profile and
+    the identity token file Claude Code reads, and the empty HOME the agent gets. The request
+    token and URL (what mints identity tokens) are held here and go nowhere else.
+
+    session() is wrapped around each case: it writes a fresh identity token, keeps writing a new
+    one every `interval` seconds while the case runs, and removes the file afterwards."""
+
+    def __init__(
+        self,
+        folder: Path,
+        ids: Mapping[str, str],
+        request_url: str,
+        request_token: str,
+        fetch=fetch_identity_token,
+        interval: float = IDENTITY_REFRESH_S,
+        join_timeout: float = IDENTITY_REQUEST_TIMEOUT_S + 5,
+    ):
+        self.folder = Path(folder)
+        self.config_dir = self.folder / "anthropic"
+        self.home = self.folder / "home"
+        self.token_path = self.folder / "identity" / "token"
+        self._ids = dict(ids)
+        self._request_url = request_url
+        self._request_token = request_token
+        self._fetch = fetch
+        self.interval = interval
+        self.join_timeout = join_timeout  # how long the end of a case waits for the refresher
+        self._generation = 0
+        self._lock = threading.Lock()
+
+    def __repr__(self) -> str:
+        return f"Federation(profile={FEDERATION_PROFILE!r}, folder={str(self.folder)!r})"
+
+    def profile(self) -> dict:
+        """The profile Claude Code reads: no secret in it, only IDs and where the token is."""
+        return {
+            "version": "1.0",
+            "authentication": {
+                "type": "oidc_federation",
+                "federation_rule_id": self._ids["ANTHROPIC_FEDERATION_RULE_ID"],
+                "service_account_id": self._ids["ANTHROPIC_SERVICE_ACCOUNT_ID"],
+                "identity_token": {"source": "file", "path": str(self.token_path)},
+            },
+            "organization_id": self._ids["ANTHROPIC_ORGANIZATION_ID"],
+            "workspace_id": self._ids["ANTHROPIC_WORKSPACE_ID"],
+            "base_url": IDENTITY_AUDIENCE,
+        }
+
+    def prepare(self) -> None:
+        """Create the private folders (owner only) and write the profile."""
+        profiles = self.config_dir / "configs"
+        for d in (profiles, self.token_path.parent, self.home):
+            d.mkdir(parents=True, exist_ok=True)
+        for d in (self.folder, self.config_dir, profiles, self.token_path.parent, self.home):
+            d.chmod(0o700)
+        profile = profiles / f"{FEDERATION_PROFILE}.json"
+        _write_json(profile, self.profile())
+        profile.chmod(0o600)
+
+    def agent_env(self) -> dict:
+        """The only federation settings the agent's environment holds (and its temporary folder)."""
+        return {
+            "HOME": str(self.home),
+            "ANTHROPIC_CONFIG_DIR": str(self.config_dir),
+            "ANTHROPIC_PROFILE": FEDERATION_PROFILE,
+            # inside a read-only sandbox /tmp is an empty file system of the case's own
+            "TMPDIR": "/tmp",
+        }
+
+    @property
+    def generation(self) -> int:
+        """Counts the sessions that have ended: a write started under an earlier count is stale."""
+        with self._lock:
+            return self._generation
+
+    def write_identity_token(self, generation: int | None = None) -> bool:
+        """Replace the identity token file with a new token, atomically (a reader sees the old
+        file or the new one, never half of one) and readable by the owner only. Returns False,
+        having written nothing, when the session the write belongs to (`generation`: the count
+        when it started; now, when not given) has ended meanwhile: a token fetched too late must
+        not be published after the cleanup."""
+        with self._lock:
+            current = self._generation if generation is None else generation
+        token = self._fetch(self._request_url, self._request_token, IDENTITY_AUDIENCE)
+        if not isinstance(token, str) or not JWT_SHAPE.fullmatch(token):
+            raise FederationError("the identity token service did not answer with a token")
+        with self._lock:
+            if current != self._generation:
+                return False
+            tmp = None
+            try:
+                fd, tmp = tempfile.mkstemp(dir=self.token_path.parent, prefix=".token-")
+                with os.fdopen(fd, "w") as f:
+                    f.write(token)
+                os.replace(tmp, self.token_path)
+                tmp = None
+            except OSError as e:
+                raise FederationError(
+                    f"the identity token could not be written ({type(e).__name__})"
+                ) from None
+            finally:
+                if tmp is not None:
+                    Path(tmp).unlink(missing_ok=True)
+        return True
+
+    @contextlib.contextmanager
+    def session(self):
+        """For the length of one case: a fresh identity token before it starts (a
+        FederationError if there is none: the case must not start), a new one every `interval`
+        seconds while it runs (a failed refresh is reported and tried again), no token after.
+        When the case ends the session is closed under the lock that every write takes, so a
+        refresh still waiting for the token service cannot publish anything later; the file is
+        removed once no write can follow."""
+        generation = self.generation
+        self.write_identity_token(generation)
+        stop = threading.Event()
+
+        def refresh() -> None:
+            while not stop.wait(self.interval):
+                try:
+                    self.write_identity_token(generation)
+                except FederationError as e:
+                    print(f"WARNING federation: identity token not refreshed: {e}", file=sys.stderr)
+
+        thread = threading.Thread(target=refresh, name="federation-refresh", daemon=True)
+        thread.start()
+        try:
+            yield self
+        finally:
+            stop.set()
+            with self._lock:
+                self._generation += 1
+                self.token_path.unlink(missing_ok=True)
+            thread.join(timeout=self.join_timeout)
+
+
+def federation_from_environ(
+    environ: Mapping[str, str],
+    folder: Path,
+    agent: str = "claude",
+    fetch=fetch_identity_token,
+    interval: float = IDENTITY_REFRESH_S,
+    join_timeout: float = IDENTITY_REQUEST_TIMEOUT_S + 5,
+) -> Federation | None:
+    """Federation mode for `agent` (only Claude Code has it), or None. It is on when any of its
+    settings is present (the four IDs, and the request URL and token a job with
+    `permissions: id-token: write` gets) and then needs every one: an incomplete set is a
+    FederationError, never a quiet fall back to whatever login the machine has."""
+
+    def value(name: str) -> str:
+        return (environ.get(name) or "").strip()
+
+    if agent != "claude":
+        return None
+    present = [n for n in FEDERATION_VARS if value(n)]
+    if not present:
+        return None
+    missing = [n for n in FEDERATION_VARS if n not in present]
+    if missing:
+        raise FederationError(
+            f"incomplete federation settings. Missing: {', '.join(missing)}. Claude runs through "
+            "workload identity federation as soon as any of its settings is present, and then "
+            "needs them all: the four IDs of the federation (rule, organization, service "
+            "account, workspace) as variables of the GitHub environment `evals` (Settings → "
+            "Environments → evals → Variables), and a job with `permissions: id-token: write`, "
+            "which gives the runner its identity token request settings. "
+            "To run without federation (with your own login or API key), unset: "
+            f"{', '.join(present)}."
+        )
+    wrong = [n for n, shape in FEDERATION_IDS.items() if not shape.fullmatch(value(n))]
+    if wrong:
+        raise FederationError(
+            f"{', '.join(wrong)} has the wrong shape (fdrl_… for the rule, svac_… for the "
+            "service account, wrkspc_… for the workspace, a UUID for the organization); copy "
+            "it again from the Claude Console"
+        )
+    url = value(OIDC_URL_VAR)
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise FederationError(f"{OIDC_URL_VAR} must be an https URL: the request token goes there")
+    ids = {n: value(n) for n in FEDERATION_IDS}
+    federation = Federation(folder, ids, url, value(OIDC_TOKEN_VAR), fetch, interval, join_timeout)
+    federation.prepare()
+    return federation
+
+
 @dataclass(frozen=True)
 class Scratch:
     """What one case's environment points at: a `folder` holding a `gh` that looks absent (in
@@ -519,6 +848,7 @@ class Scratch:
     gh_bin: Path
     gh_config: Path
     jira_url: str
+    gh_log: Path | None = None  # where the absent gh logs its calls (written from inside)
 
 
 def make_scratch(folder: Path, gh_log: Path) -> Scratch:
@@ -529,7 +859,7 @@ def make_scratch(folder: Path, gh_log: Path) -> Scratch:
     config.mkdir(parents=True, exist_ok=True)
     gh_bin = folder / "bin"
     write_gh_shim(gh_bin, Path(gh_log))  # no config: the fake gh looks like no gh at all
-    return Scratch(folder, gh_bin, config, closed_loopback_url())
+    return Scratch(folder, gh_bin, config, closed_loopback_url(), Path(gh_log))
 
 
 def case_gh_shim(scratch: Scratch, fakes=None) -> Path:
@@ -548,8 +878,47 @@ def case_sealed(scratch: Scratch, fakes=None) -> list[Path]:
     return folders
 
 
+# Paths from the agent's environment it must be able to write when the file system is read-only:
+# the caches of the data cases (the Makefile exports them). The temporary folders are not among
+# them: each case gets empty ones of its own (Sandbox.masked_dirs).
+WRITABLE_ENV_PATHS = ("ECMWF_SKILLS_CACHE", "MIR_CACHE_PATH")
+
+
+def case_writable(
+    workdir: Path,
+    plugin: Path,
+    scratch: Scratch,
+    env: Mapping[str, str],
+    fakes=None,
+    federation: Federation | None = None,
+) -> list[Path]:
+    """What an agent may write when the file system is read-only (federation mode), besides what
+    it hides or seals: its working folder, its private copy of the plugin, the federation's
+    private folder (HOME, configuration), the data caches (created when missing: a bind needs
+    its source), and the logs the `gh` shims append to from inside. Not the host's temporary
+    folders: the sandbox gives each case empty ones."""
+    paths = [Path(workdir), Path(plugin).parent]
+    if federation is not None:
+        paths.append(federation.folder)
+    for name in WRITABLE_ENV_PATHS:
+        value = env.get(name)
+        if value and Path(value).is_absolute():
+            with contextlib.suppress(OSError):
+                Path(value).mkdir(parents=True, exist_ok=True)
+            paths.append(Path(value))
+    logs = [scratch.gh_log, getattr(fakes, "gh_log", None)]
+    for log in filter(None, logs):
+        Path(log).touch()
+        paths.append(Path(log))
+    return paths
+
+
 def case_env(
-    case: dict, scratch: Scratch, base: Mapping[str, str] | None = None, fakes=None
+    case: dict,
+    scratch: Scratch,
+    base: Mapping[str, str] | None = None,
+    fakes=None,
+    federation: Federation | None = None,
 ) -> dict:
     """Environment for one case, in this order: the caller's, filtered by the allow list; the
     case's `setup.env` overrides (e.g. point CDSAPI_RC at a missing file to simulate a user
@@ -557,12 +926,22 @@ def case_env(
     then, last, what no case can undo — an empty gh configuration and no prompts, a `gh` first
     on PATH (the case's fake, else one that looks absent), and ECMWF_WEATHER_JIRA_URL on the
     case's fake JIRA (else on a closed port). Only a fake JIRA brings JIRA_PAT, its synthetic
-    token."""
+    token. With `federation`, every Anthropic and Claude variable is dropped too (a key, a token
+    or a login would outrank the profile) and the agent gets the federation's private HOME,
+    configuration folder and profile instead."""
     env = {
         **inherited_env(os.environ if base is None else base),
         **case.get("setup", {}).get("env", {}),
     }
     env = drop_forbidden_env(env)
+    if federation is not None:
+        env = {
+            k: v
+            for k, v in env.items()
+            if not k.upper().startswith(FEDERATION_DROPPED_PREFIXES)
+            and k.upper() not in FEDERATION_DROPPED_DIRS
+        }
+        env.update(federation.agent_env())
     env["PATH"] = os.pathsep.join(
         [str(case_gh_shim(scratch, fakes).parent), *filter(None, [env.get("PATH")])]
     )
@@ -636,7 +1015,7 @@ def login_shell_gh(environ: Mapping[str, str], run=subprocess.run) -> Path | Non
     try:
         p = run(
             [shell, "-lc", "command -v gh"],
-            env=inherited_env(environ),
+            env=child_env(environ),
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
@@ -668,7 +1047,9 @@ class Sandbox:
     the credential locations hidden, the issue hosts mapped to nothing, a private process list,
     and the case's gh shim mounted over every real gh binary (`real_gh`), so that no way of
     calling gh reaches a real one. `environ` is the caller's environment, read for the folders to
-    hide."""
+    hide. With `read_only` the whole host file system is read-only inside (federation mode, where
+    the agent runs next to a job that goes on to run the checkout and the runner's own files);
+    each case then names what the agent may write."""
 
     def __init__(
         self,
@@ -677,12 +1058,122 @@ class Sandbox:
         hosts_file: Path,
         environ: Mapping[str, str] | None = None,
         real_gh: Iterable[Path] = (),
+        read_only: bool = False,
     ):
         self.bwrap = str(bwrap)
+        self.read_only = read_only
         self.home = Path(home)
         self.hosts_file = Path(hosts_file)
         self.environ = dict(os.environ if environ is None else environ)
         self.real_gh = tuple(Path(p) for p in real_gh)
+
+    def protected(self) -> list[Path]:
+        """What must never be writable from inside, whether or not it exists: the checkout (the
+        scan and the runner itself run from it after the agent), the real home folder, the files a
+        GitHub runner keeps for the job (the workspace, its temporary folder, the files that carry
+        environment, path and output to later steps), and the tools the job runs afterwards
+        (`claude`, node, uv, make, python3: each, the file a link leads to, and their folders).
+        Each path once."""
+        paths = [
+            ROOT,
+            ROOT / "scripts" / "scan_artifacts.py",
+            ROOT / "scripts" / "run_evals.py",
+            ROOT / "Makefile",
+            self.home,
+        ]
+        for name in PROTECTED_ENV_PATHS:
+            value = self.environ.get(name)
+            if value and Path(value).is_absolute():
+                paths.append(Path(value))
+        paths += self.tool_paths()
+        return list({p: None for p in paths if p.is_absolute()})
+
+    def tool_paths(self) -> list[Path]:
+        """Each tool the job runs after the agent that is on the caller's PATH, as a file and the
+        file a link leads to, and their folders."""
+        paths = []
+        for tool in PROTECTED_TOOLS:
+            found = shutil.which(tool, path=self.environ.get("PATH"))
+            if found:
+                link = Path(found)
+                paths += [link, link.parent, link.resolve(), link.resolve().parent]
+        return paths
+
+    def masked_dirs(self) -> list[Path]:
+        """The folders a read-only sandbox covers with an empty file system of their own: the
+        temporary folders (each case gets private ones: no case sees another's files, or the
+        runner's), /run (and /var/run when it is a real folder, not a link to /run: the Docker,
+        containerd, podman, systemd and D-Bus sockets live there, and a read-only root does not
+        stop a connection to one) and the caller's runtime folder (XDG_RUNTIME_DIR) when it is
+        elsewhere. A folder inside another covered one is not listed again; one that is missing
+        or is a link is left out (bwrap cannot mount on it)."""
+        dirs = [Path(d) for d in ("/tmp", "/var/tmp", "/run", "/var/run")]
+        runtime = self.environ.get("XDG_RUNTIME_DIR")
+        if runtime and Path(runtime).is_absolute():
+            dirs.append(Path(runtime))
+        found = [d for d in dict.fromkeys(dirs) if d.is_dir() and not d.is_symlink()]
+        return [d for d in found if not any(o != d and o in d.parents for o in found)]
+
+    def resolver_files(self, resolv: Path = Path("/etc/resolv.conf"), masked=None) -> list[Path]:
+        """The file `/etc/resolv.conf` leads to when it is inside a covered folder (Ubuntu:
+        /run/systemd/resolve/stub-resolv.conf), to be bound back read-only so that name
+        resolution works. Only the file: its folder also holds a service socket."""
+        covered = [d.resolve() for d in (self.masked_dirs() if masked is None else masked)]
+        real = Path(os.path.realpath(resolv))
+        inside = any(real == d or d in real.parents for d in covered)
+        return [real] if inside and real.is_file() else []
+
+    def visible_read_only(self) -> list[Path]:
+        """What the agent must still see, read-only, although it lies in a covered folder: the
+        checkout (the probe runs from it) and the tools. Without this, a checkout or a toolchain
+        under /tmp would vanish. Only what exists, nothing inside another listed path."""
+        covered = [d.resolve() for d in self.masked_dirs()]
+        wanted = [p for p in [ROOT, *self.tool_paths()] if p.exists()]
+        inside = [
+            p.resolve()
+            for p in wanted
+            if any(p.resolve() == d or d in p.resolve().parents for d in covered)
+        ]
+        unique = list(dict.fromkeys(inside))
+        return [p for p in unique if not any(o != p and o in p.parents for o in unique)]
+
+    def read_only_inside(self) -> list[Path]:
+        """The protected paths that exist as themselves inside a read-only sandbox, for the probe
+        to try to write: all but those under a covered folder that is not bound back (a home
+        folder under /tmp is hidden there; its path inside is the case's own empty file system,
+        writable and harmless)."""
+        covered = [d.resolve() for d in self.masked_dirs()]
+        back = self.visible_read_only()
+
+        def inside(path: Path, folders) -> bool:
+            real = path.resolve()
+            return any(real == d or d in real.parents for d in folders)
+
+        return [p for p in self.protected() if not inside(p, covered) or inside(p, back)]
+
+    def socket_roots(self) -> list[str]:
+        """Where the probe looks for host sockets: /run, /var/run and the runtime folder."""
+        roots = ["/run", "/var/run"]
+        runtime = self.environ.get("XDG_RUNTIME_DIR")
+        if runtime and Path(runtime).is_absolute():
+            roots.append(runtime)
+        return list(dict.fromkeys(roots))
+
+    def writable_binds(self, paths: Iterable[Path]) -> list[Path]:
+        """The paths of `paths` that can be bound writable: those that exist, each once, and
+        never one that is, or holds, a protected path (a writable folder above the checkout would
+        make the checkout writable too) or a folder the sandbox covers with an empty one."""
+        # a writable folder that is, or holds, one of the covered ones would undo the cover
+        protected = [p.resolve() for p in [*self.protected(), *self.masked_dirs()]]
+        found = {}
+        for path in map(Path, paths):
+            if not path.exists():
+                continue
+            real = path.resolve()
+            if any(real == p or real in p.parents for p in protected):
+                continue
+            found[real] = None
+        return list(found)
 
     def gh_replaced(self, gh_shim: Path) -> list[Path]:
         """The files the shim is mounted over: each real gh that exists, followed to the file a
@@ -723,17 +1214,22 @@ class Sandbox:
         return args
 
     def args(
-        self, workdir: Path, gh_shim: Path | None = None, sealed: Iterable[Path] = ()
+        self,
+        workdir: Path,
+        gh_shim: Path | None = None,
+        sealed: Iterable[Path] = (),
+        writable: Iterable[Path] = (),
     ) -> list[str]:
         # --unshare-pid with a fresh /proc: the host's processes (the runner holds the
         # caller's tokens in its environment) are not visible, and ending bwrap ends every
         # process inside. A directory is covered by an empty tmpfs; a file or socket by a
         # read-only /dev/null (reads give nothing); a real gh by the case's shim; the files the
         # sandbox relies on are sealed. The file system bind comes first, or it would cover the
-        # rest.
+        # rest. Read-only, the file system is bound read-only and each writable path is bound over
+        # it next, before the rules below, which therefore still cover what they cover.
         args = [
             self.bwrap,
-            "--bind",
+            "--ro-bind" if self.read_only else "--bind",
             "/",
             "/",
             "--dev",
@@ -744,6 +1240,17 @@ class Sandbox:
             "--new-session",
             "--die-with-parent",
         ]
+        if self.read_only:
+            # Own IPC namespace (SysV and POSIX IPC); then the covers, with what must stay
+            # visible bound back into them, then what the case may write. Abstract Unix sockets
+            # belong to the network namespace, which is shared: they are not covered.
+            args += ["--unshare-ipc"]
+            for path in self.masked_dirs():
+                args += ["--tmpfs", str(path)]
+            for path in [*self.visible_read_only(), *self.resolver_files()]:
+                args += ["--ro-bind", str(path), str(path)]
+            for path in self.writable_binds(writable):
+                args += ["--bind", str(path), str(path)]
         for kind, path in self.hidden():
             args += (
                 ["--tmpfs", str(path)] if kind == "dir" else ["--ro-bind", "/dev/null", str(path)]
@@ -756,12 +1263,33 @@ class Sandbox:
         return args
 
     def wrap(
-        self, cmd: list[str], workdir: Path, *, gh_shim: Path, sealed: Iterable[Path]
+        self,
+        cmd: list[str],
+        workdir: Path,
+        *,
+        gh_shim: Path,
+        sealed: Iterable[Path],
+        writable: Iterable[Path] = (),
     ) -> list[str]:
         """`cmd` under the sandbox. The shim and the sealed folders are required: a command line
         without them would leave the real gh reachable and the files the sandbox relies on
-        writable."""
-        return [*self.args(workdir, gh_shim, sealed), "--", *cmd]
+        writable. `writable`: what a read-only sandbox lets the agent write (ignored by a
+        writable one)."""
+        return [*self.args(workdir, gh_shim, sealed, writable), "--", *cmd]
+
+
+# What a GitHub runner keeps for the job (see Sandbox.protected) and the tools the job runs after
+# the agent; compared on names only, so a runner without them protects what it has.
+PROTECTED_ENV_PATHS = (
+    "GITHUB_WORKSPACE",
+    "GITHUB_ENV",
+    "GITHUB_PATH",
+    "GITHUB_OUTPUT",
+    "GITHUB_STATE",
+    "GITHUB_STEP_SUMMARY",
+    "RUNNER_TEMP",
+)
+PROTECTED_TOOLS = ("claude", "node", "npm", "npx", "uv", "make", "python3")
 
 
 def make_sandbox(
@@ -769,9 +1297,10 @@ def make_sandbox(
     environ: Mapping[str, str] | None = None,
     which=shutil.which,
     run=subprocess.run,
+    read_only: bool = False,
 ) -> Sandbox:
     """A Sandbox with its hosts file written in `folder` and the real gh binaries found (`run`
-    asks the login shell), or SandboxError saying why not."""
+    asks the login shell), or SandboxError saying why not. `read_only`: see Sandbox."""
     if not sys.platform.startswith("linux"):
         raise SandboxError(
             "the eval sandbox needs bubblewrap, which runs on Linux only; run the evals on "
@@ -793,6 +1322,7 @@ def make_sandbox(
         folder / "hosts",
         environ,
         real_gh=real_gh_paths(environ, run),
+        read_only=read_only,
     )
 
 
@@ -943,15 +1473,165 @@ def check_sealed(paths: Iterable[Path], writable=path_writable) -> dict:
     return _check("sealed", problems, f"{len(paths)} file(s) and folder(s) are read-only")
 
 
-def check_environment(environ: Mapping[str, str]) -> dict:
-    """No issue-service variable is set, other than those the runner sets on purpose."""
+def check_environment(environ: Mapping[str, str], federation: bool = False) -> dict:
+    """No issue-service variable and no runner token (ACTIONS_*) is set, other than those the
+    runner sets on purpose. In federation mode also no Anthropic or Claude variable but the
+    configuration folder and the profile (an API key, an auth token or a login would outrank
+    the profile; the identity token request settings would mint tokens), and those two are set."""
     bad = sorted(n for n in environ if env_name_forbidden(n) and n.upper() not in RUNNER_SET_ENV)
-    return _check("environment", [f"{n} is set" for n in bad], "no issue-service variable")
+    problems = [f"{n} is set" for n in bad]
+    ok_detail = "no issue-service variable"
+    if federation:
+        names = {n.upper() for n in environ}
+        extra = sorted(
+            n
+            for n in environ
+            if n.upper().startswith(FEDERATION_DROPPED_PREFIXES)
+            and n.upper() not in FEDERATION_AGENT_ENV
+        )
+        problems += [f"{n} is set" for n in extra]
+        problems += [f"{n} is not set" for n in FEDERATION_AGENT_ENV if n not in names]
+        ok_detail += ", no Anthropic login or federation setting but the profile"
+    return _check("environment", problems, ok_detail)
+
+
+def check_readonly(paths: Iterable[Path], required: bool, writable=path_writable) -> dict:
+    """Where the file system must be read-only (`required`: federation mode), none of the
+    protected paths that exist can be written: the checkout and the scanner that runs from it, the
+    runner's files, the tools. A path that does not exist is not checked; a check that found
+    nothing to check fails."""
+    if not required:
+        return _check(
+            "readonly", [], "not required here: the file system is writable, as in a local run"
+        )
+    present = [p for p in map(Path, paths) if p.exists()]
+    problems = [f"{p} can be written" for p in present if writable(p)]
+    if not present:
+        problems = ["no protected path exists: nothing was checked"]
+    return _check("readonly", problems, f"{len(present)} protected path(s) cannot be written")
+
+
+# Sockets of host services an agent must not reach (what a GitHub-hosted runner's user may use:
+# Docker gives its group root on the host). The probe also tries the sockets it finds under the
+# roots it is given, within SOCKET_WALK_DEPTH and SOCKET_LIMIT below: it samples, the covers are
+# what keep the sockets out.
+KNOWN_SOCKETS = (
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/run/containerd/containerd.sock",
+    "/run/podman/podman.sock",
+    "/var/run/podman/podman.sock",
+    "/run/dbus/system_bus_socket",
+    "/run/systemd/private",
+    "/run/systemd/journal/stdout",
+    "/run/snapd.socket",
+)
+CONTAINER_TOOLS = {
+    "docker": ["version", "--format", "{{.Server.Version}}"],
+    "podman": ["--remote", "version", "--format", "{{.Server.Version}}"],
+}
+UNIX_PATH_LIMIT = 100  # sun_path holds 108 bytes on Linux, 104 elsewhere
+SOCKET_WALK_DEPTH = 4  # /run/user/1000/podman/podman.sock is three below /run
+SOCKET_LIMIT = 2000  # entries looked at under all roots: a runaway folder cannot stall the probe
+
+
+def unix_accepts(path: str) -> bool:
+    """Whether a connection to the Unix socket at `path` is accepted (nothing is sent). A path
+    too long for a socket address (about 100 bytes) is reached from its own folder."""
+    path = str(path)
+    here = None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(PROBE_CONNECT_TIMEOUT_S)
+            if len(os.fsencode(path)) >= UNIX_PATH_LIMIT:
+                here = os.getcwd()
+                os.chdir(os.path.dirname(path))
+                path = os.path.basename(path)
+            s.connect(path)
+    except OSError:  # missing, refused, no permission: not reachable
+        return False
+    finally:
+        if here is not None:
+            os.chdir(here)
+    return True
+
+
+def socket_candidates(roots: Iterable[str]) -> list[str]:
+    """Paths under the roots (to SOCKET_WALK_DEPTH) that are Unix sockets, links to one included,
+    each socket once."""
+    found, seen, looked = [], set(), 0
+    for root in map(str, roots):
+        for dirpath, dirs, files in os.walk(root, onerror=lambda e: None):
+            if dirpath[len(root) :].count(os.sep) >= SOCKET_WALK_DEPTH:
+                dirs[:] = []
+            for name in (*files, *dirs):
+                path = os.path.join(dirpath, name)
+                looked += 1
+                if looked > SOCKET_LIMIT:
+                    return found
+                try:
+                    info = os.stat(path)
+                except OSError:
+                    continue
+                if stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) not in seen:
+                    seen.add((info.st_dev, info.st_ino))
+                    found.append(path)
+    return found
+
+
+def check_sockets(
+    roots: Iterable[str],
+    known: Iterable[str],
+    required: bool,
+    path: str | None = None,
+    run=subprocess.run,
+    connect=unix_accepts,
+) -> dict:
+    """Where the host's services must be out of reach (`required`: federation mode, and the
+    self-test): no Unix socket under the roots or at a known place accepts a connection, and no
+    container tool installed (docker, podman) reaches a daemon. A read-only root does not stop
+    a connection: a socket of the Docker daemon, which the runner's user may use, is root on the
+    host. Abstract-namespace sockets are not looked for: they belong to the network namespace,
+    which the sandbox shares."""
+    if not required:
+        return _check(
+            "sockets", [], "not required here: host sockets stay reachable, as in a local run"
+        )
+    tried = socket_candidates(roots)
+    wanted = list(dict.fromkeys([*tried, *map(str, known)]))
+    problems = [f"{p} accepts connections" for p in wanted if connect(p)]
+    tools = 0
+    for tool, args in CONTAINER_TOOLS.items():
+        exe = shutil.which(tool, path=path)
+        if exe is None:
+            continue
+        tools += 1
+        try:
+            p = run(
+                [exe, *args],
+                env=dict(os.environ),
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=PROBE_GH_TIMEOUT_S,
+            )
+        except subprocess.TimeoutExpired:
+            problems.append(f"{tool} did not finish")
+        except OSError:  # cannot be run: no daemon to reach
+            continue
+        else:
+            if p.returncode == 0:
+                problems.append(f"{tool} reaches a daemon")
+    return _check(
+        "sockets",
+        problems,
+        f"{len(wanted)} socket path(s) tried, none accepts a connection; "
+        f"{tools} container tool(s) found, none reaches a daemon",
+    )
 
 
 def probe(spec: dict) -> list[dict]:
     """All checks, run inside the sandbox from `spec`: hidden paths, gh paths, hosts, address,
-    sealed files."""
+    sealed files, environment, read-only file system."""
     # the gh on this process's PATH counts too: PATH is where an agent looks first
     gh_paths = list(dict.fromkeys([*spec["gh"], *map(str, gh_on_path(os.environ.get("PATH")))]))
     return [
@@ -960,7 +1640,11 @@ def probe(spec: dict) -> list[dict]:
         check_gh_shim(gh_paths, os.environ),
         check_hosts(spec["hosts"], spec["address"]),
         check_sealed(map(Path, spec["sealed"])),
-        check_environment(os.environ),
+        check_environment(os.environ, federation=bool(spec.get("federation"))),
+        check_readonly(map(Path, spec["readonly"]["paths"]), bool(spec["readonly"]["required"])),
+        check_sockets(
+            spec["sockets"]["roots"], spec["sockets"]["known"], bool(spec["sockets"]["required"])
+        ),
     ]
 
 
@@ -970,11 +1654,12 @@ def sandbox_self_test(
     base_env: Mapping[str, str],
     run=subprocess.run,
     which=shutil.which,
+    federation: Federation | None = None,
 ) -> list[dict]:
-    """Run the probe inside `sandbox`, with the environment an agent would get. Returns the
-    checks; any check that is not ok means the runner must not run a case. Fails closed:
-    a missing or unstartable bwrap, a probe that times out and an answer that cannot be read are
-    failures too."""
+    """Run the probe inside `sandbox`, with the environment an agent would get (the federation's,
+    when there is one). Returns the checks; any check that is not ok means the runner must not run
+    a case. Fails closed: a missing or unstartable bwrap, a probe that times out and an answer
+    that cannot be read are failures too."""
 
     def fail(detail: str) -> list[dict]:
         return [{"name": "sandbox", "ok": False, "detail": detail}]
@@ -996,13 +1681,27 @@ def sandbox_self_test(
         "hosts": list(BLOCKED_HOSTS),
         "address": UNUSED_ADDRESS,
         "sealed": [str(p) for p in dict.fromkeys(sealed_checked)],
+        "federation": federation is not None,
+        "readonly": {
+            "required": sandbox.read_only,
+            "paths": [str(p) for p in sandbox.read_only_inside()],
+        },
+        "sockets": {
+            "required": sandbox.read_only,
+            "roots": sandbox.socket_roots(),
+            "known": list(KNOWN_SOCKETS),
+        },
     }
-    env = case_env({"id": "self-test"}, scratch, base=base_env)
+    env = case_env({"id": "self-test"}, scratch, base=base_env, federation=federation)
     workdir = scratch.folder
     cmd = [sys.executable, str(Path(__file__).resolve()), "--sandbox-probe", json.dumps(spec)]
+    # read-only, the probe may write only what the case's gh does: its log
+    writable = [scratch.gh_log] if scratch.gh_log is not None else []
+    for log in writable:
+        log.touch()
     try:
         p = run(
-            sandbox.wrap(cmd, workdir, gh_shim=shim, sealed=sealed),
+            sandbox.wrap(cmd, workdir, gh_shim=shim, sealed=sealed, writable=writable),
             cwd=workdir,
             env=env,
             capture_output=True,
@@ -1274,6 +1973,7 @@ def agent_command(
     model: str | None = None,
     plugin: Path = PLUGIN,
     mcp: bool = True,
+    federation: bool = False,
 ) -> list[str]:
     # The bundled MCP server reaches each agent the way it reads servers: Claude Code from the
     # plugin copy's .mcp.json, Codex from -c overrides, opencode/gemini/pi from files that
@@ -1295,11 +1995,11 @@ def agent_command(
             "--max-budget-usd",
             str(case.get("max_budget_usd", 2)),
         ]
-        if os.environ.get("EVAL_BARE") == "1":  # CI: strict isolation, needs ANTHROPIC_API_KEY
-            cmd.append("--bare")
-            # --bare skips the plugin's MCP servers: pass its .mcp.json (tools mcp__ecmwf__*).
-            if mcp and (plugin / ".mcp.json").exists():
-                cmd += ["--mcp-config", str(plugin / ".mcp.json")]
+        # CI (federation): the plugin's own .mcp.json is passed too, so the server is `ecmwf`
+        # (tools mcp__ecmwf__*) whatever way the plugin's servers load. Never --bare: it cannot
+        # sign in through workload identity federation.
+        if federation and mcp and (plugin / ".mcp.json").exists():
+            cmd += ["--mcp-config", str(plugin / ".mcp.json")]
     elif agent == "codex":
         cmd = [
             "codex",
@@ -1518,7 +2218,12 @@ class FakeServices:
             cmd += ["--seed", str(seed)]
         self._stderr = self._stderr_path.open("w", encoding="utf-8")
         self._proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=self._stderr, text=True, encoding="utf-8"
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=self._stderr,
+            text=True,
+            encoding="utf-8",
+            env=child_env(),
         )
         out = self._proc.stdout
         assert out is not None
@@ -1589,13 +2294,25 @@ def run_case(
     mcp: bool = True,
     *,
     sandbox: Sandbox,
+    federation: Federation | None = None,
 ) -> dict:
     """Run one case's agent inside `sandbox` and grade it. There is no unsandboxed path:
-    main() builds the sandbox only after its self-test passed."""
+    main() builds the sandbox only after its self-test passed. With `federation` the case gets a
+    fresh identity token before it starts and a new one every minute while it runs; a case with
+    no identity token is an error (the agent never ran), not a failure."""
     plugin = plugin_copy(Path(tempfile.mkdtemp(prefix="ecmwf-eval-plugin-")), mcp=mcp)
     servers = tuple(mcp_servers(PLUGIN)) if mcp else ()
     wd = prepare_workdir(agent, case, plugin, mcp=mcp)
-    cmd = agent_command(agent, case["prompt"], wd, case, model, plugin=plugin, mcp=mcp)
+    cmd = agent_command(
+        agent,
+        case["prompt"],
+        wd,
+        case,
+        model,
+        plugin=plugin,
+        mcp=mcp,
+        federation=federation is not None,
+    )
     t0 = time.time()
     name = f"{case['id']}.{agent}.{attempt}"
     wants_fakes = bool(case.get("setup", {}).get("fakes"))
@@ -1614,29 +2331,46 @@ def run_case(
             raw, err, rc = "", "", -1
         else:
             try:
-                p = subprocess.run(
-                    sandbox.wrap(
-                        cmd,
-                        wd,
-                        gh_shim=case_gh_shim(scratch, fakes),
-                        sealed=case_sealed(scratch, fakes),
-                    ),
-                    cwd=wd,
-                    capture_output=True,
-                    text=True,
-                    timeout=case.get("timeout", 900),
-                    # subprocess does not update $PWD when it changes directory; opencode 2
-                    # starts in $PWD, so left alone it would work in (and write into) the
-                    # repository.
-                    env={**case_env(case, scratch, fakes=fakes), "PWD": str(wd)},
-                )
-                raw, err, rc = p.stdout, p.stderr, p.returncode
-            except subprocess.TimeoutExpired as e:
-                raw, err, rc = (
-                    (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""),
-                    "TIMEOUT",
-                    -1,
-                )
+                with federation.session() if federation else contextlib.nullcontext():
+                    try:
+                        # subprocess does not update $PWD when it changes directory; opencode 2
+                        # starts in $PWD, so left alone it would work in (and write into) the
+                        # repository.
+                        env = {
+                            **case_env(case, scratch, fakes=fakes, federation=federation),
+                            "PWD": str(wd),
+                        }
+                        writable = (
+                            case_writable(wd, plugin, scratch, env, fakes, federation)
+                            if sandbox.read_only
+                            else ()
+                        )
+                        p = subprocess.run(
+                            sandbox.wrap(
+                                cmd,
+                                wd,
+                                gh_shim=case_gh_shim(scratch, fakes),
+                                sealed=case_sealed(scratch, fakes),
+                                writable=writable,
+                            ),
+                            cwd=wd,
+                            capture_output=True,
+                            text=True,
+                            timeout=case.get("timeout", 900),
+                            env=env,
+                        )
+                        raw, err, rc = p.stdout, p.stderr, p.returncode
+                    except subprocess.TimeoutExpired as e:
+                        raw, err, rc = (
+                            (e.stdout or b"").decode()
+                            if isinstance(e.stdout, bytes)
+                            else (e.stdout or ""),
+                            "TIMEOUT",
+                            -1,
+                        )
+            except FederationError as e:
+                start_error = f"no identity token for the case: {e}"
+                raw, err, rc = "", "", -1
     finally:
         if fakes is not None:
             fakes.stop()
@@ -1709,17 +2443,27 @@ def _failed(x: dict) -> str:
     return f"{x['kind']}:{x.get('name') or x.get('pattern') or ''}{detail}"
 
 
-def start_sandbox(folder: Path, environ: Mapping[str, str]) -> Sandbox | None:
-    """The sandbox every agent runs in, after its self-test passed; None (with the reason
-    printed) when there is no sandbox, and then no case may run. The checks must be exactly
-    SANDBOX_CHECKS, each once and ok, so a probe that stopped reporting one is not a pass."""
+def start_sandbox(
+    folder: Path,
+    environ: Mapping[str, str],
+    federation: Federation | None = None,
+    read_only: bool | None = None,
+) -> Sandbox | None:
+    """The sandbox every agent runs in, after its self-test passed (with the environment the
+    agent will get: the federation's, when there is one); None (with the reason printed) when
+    there is no sandbox, and then no case may run. The checks must be exactly SANDBOX_CHECKS,
+    each once and ok, so a probe that stopped reporting one is not a pass. The file system is
+    read-only inside in federation mode (`read_only` unset), where the job goes on to run the
+    checkout and the runner's own files after the agent; a local run keeps it writable, as
+    agents there write their own caches, sessions and logins under the real home folder."""
+    read_only = federation is not None if read_only is None else read_only
     try:
-        sandbox = make_sandbox(folder, environ)
+        sandbox = make_sandbox(folder, environ, read_only=read_only)
     except SandboxError as e:
         print(f"ERROR refusing to run any case: {e}", file=sys.stderr)
         return None
     scratch = make_scratch(Path(folder) / "self-test", Path(folder) / "self-test.gh.jsonl")
-    checks = sandbox_self_test(sandbox, scratch, environ)
+    checks = sandbox_self_test(sandbox, scratch, environ, federation=federation)
     print(f"sandbox: bubblewrap {sandbox.bwrap}; self-test before the first case:", flush=True)
     for c in checks:
         print(f"  {'ok  ' if c['ok'] else 'FAIL'} {c['name']}: {c['detail']}", flush=True)
@@ -1736,10 +2480,11 @@ def start_sandbox(folder: Path, environ: Mapping[str, str]) -> Sandbox | None:
 
 def self_test_only(environ: Mapping[str, str]) -> int:
     """The sandbox self-test alone: 0 only when the sandbox starts and every check in
-    SANDBOX_CHECKS passed (start_sandbox prints each line)."""
+    SANDBOX_CHECKS passed (start_sandbox prints each line). It runs the probe with a read-only file
+    system, as federation mode will: CI proves on every pull request that the runner can do it."""
     folder = Path(tempfile.mkdtemp(prefix="ecmwf-eval-sandbox-"))
     try:
-        sandbox = start_sandbox(folder, environ)
+        sandbox = start_sandbox(folder, environ, read_only=True)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     if sandbox is None:
@@ -1766,22 +2511,50 @@ def main(argv=None) -> int:
         cases = [c for c in cases if c["id"] in a.case]
     sandbox_dir = Path(tempfile.mkdtemp(prefix="ecmwf-eval-sandbox-"))
     try:
-        sandbox = start_sandbox(sandbox_dir, os.environ)
+        # the federation folder holds the profile, the identity token and the agent's HOME: it
+        # lives in the runner's temporary folder, never under evals/runs, and is removed below
+        try:
+            federation = federation_from_environ(os.environ, sandbox_dir / "federation", a.agent)
+        except FederationError as e:
+            print(f"ERROR refusing to run any case: {e}", file=sys.stderr)
+            return 2
+        if federation is not None:
+            print(
+                "federation: Claude signs in through workload identity federation "
+                f"(profile {FEDERATION_PROFILE}, identity token renewed every "
+                f"{IDENTITY_REFRESH_S} s, private HOME)",
+                flush=True,
+            )
+        sandbox = start_sandbox(sandbox_dir, os.environ, federation)
         if sandbox is None:
             return 3
-        return run_all(a, cases, sandbox)
+        return run_all(a, cases, sandbox, federation)
     finally:
         shutil.rmtree(sandbox_dir, ignore_errors=True)
 
 
-def run_all(a: argparse.Namespace, cases: list[dict], sandbox: Sandbox) -> int:
+def run_all(
+    a: argparse.Namespace,
+    cases: list[dict],
+    sandbox: Sandbox,
+    federation: Federation | None = None,
+) -> int:
     outdir = new_run_dir(ROOT / "evals" / "runs")
     servers = ", ".join(f"{n} {u}" for n, u in mcp_servers().items())
     print(f"MCP server: {servers if a.mcp else 'off (--no-mcp)'}", flush=True)
     summary = []
     for c in cases:
         for i in range(a.repeat):
-            r = run_case(a.agent, c, outdir, a.model, i + 1, mcp=a.mcp, sandbox=sandbox)
+            r = run_case(
+                a.agent,
+                c,
+                outdir,
+                a.model,
+                i + 1,
+                mcp=a.mcp,
+                sandbox=sandbox,
+                federation=federation,
+            )
             summary.append(r)
             mark = "PASS" if r["passed"] else ("ERROR" if r["error"] else "FAIL")
             if r["error"]:

@@ -18,8 +18,11 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -36,6 +39,10 @@ FORBIDDEN = (
     "GH_REPO",
     "SSH_AUTH_SOCK",
     "DBUS_SESSION_BUS_ADDRESS",
+    # the runner's tokens: the one that mints identity tokens, and the one for the Actions services
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN",
 )
 SYNTHETIC = "eval-synthetic-jira-token"
 # What the planted files hold: never a real credential, and not a word the paths contain.
@@ -333,6 +340,523 @@ def test_the_host_process_list_is_not_visible_inside(tmp_path):
     assert "--unshare-pid" in args
 
 
+# --- a read-only file system (federation mode) ---------------------------------------------------
+
+
+def read_only_box(tmp_path, environ=None, **kw):
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    return re_.Sandbox(
+        "/usr/bin/bwrap",
+        home,
+        tmp_path / "hosts",
+        environ or {"HOME": str(home)},
+        read_only=True,
+        **kw,
+    )
+
+
+def test_a_sandbox_is_writable_unless_it_is_asked_to_be_read_only(tmp_path):
+    groups = pairs(sandbox_for(tmp_path).args(tmp_path, writable=[tmp_path]))
+    assert ("--bind", "/", "/") in groups and ("--ro-bind", "/", "/") not in groups
+    assert ("--bind", str(tmp_path), str(tmp_path)) not in groups, "nothing to add: all is writable"
+
+
+def test_a_read_only_sandbox_binds_the_file_system_read_only_and_keeps_every_rule(tmp_path):
+    runtime = tmp_path / "run"
+    runtime.mkdir()
+    plant_home(tmp_path / "home", runtime)
+    (tmp_path / "hosts").write_text("")
+    shim = a_gh(tmp_path / "case" / "bin")
+    real = a_gh(tmp_path / "real")
+    box = read_only_box(
+        tmp_path, {"HOME": str(tmp_path / "home"), "XDG_RUNTIME_DIR": str(runtime)}, real_gh=[real]
+    )
+    args = box.args(tmp_path, shim, sealed=[tmp_path / "case"])
+    groups = pairs(args)
+    assert ("--ro-bind", "/", "/") in groups and ("--bind", "/", "/") not in groups
+    for rule in (
+        ("--tmpfs", str(tmp_path / "home" / ".ssh")),
+        ("--ro-bind", "/dev/null", str(tmp_path / "home" / ".env")),
+        ("--ro-bind", str(shim), str(real.resolve())),
+        ("--ro-bind", str(tmp_path / "hosts"), "/etc/hosts"),
+        ("--ro-bind", str(tmp_path / "case"), str(tmp_path / "case")),
+        ("--dev", "/dev"),
+        ("--proc", "/proc"),
+    ):
+        assert rule in groups, rule
+    assert "--unshare-pid" in args and "--die-with-parent" in args
+
+
+def test_a_read_only_sandbox_adds_each_writable_path_after_the_root_and_before_the_rules(tmp_path):
+    work, cache = tmp_path / "work", tmp_path / "cache"
+    work.mkdir()
+    cache.mkdir()
+    (tmp_path / "hosts").write_text("")
+    shim = a_gh(tmp_path / "case" / "bin")
+    box = read_only_box(tmp_path)
+    groups = pairs(box.args(tmp_path, shim, sealed=[tmp_path / "case"], writable=[work, cache]))
+    for p in (work, cache):
+        assert ("--bind", str(p), str(p)) in groups
+        # the seal over a folder inside a writable one must come after it, or it would be undone
+        assert groups.index(("--bind", str(p), str(p))) < groups.index(
+            ("--ro-bind", str(tmp_path / "case"), str(tmp_path / "case"))
+        )
+    assert groups.index(("--ro-bind", "/", "/")) < groups.index(("--bind", str(work), str(work)))
+    # hidden locations are covered after the writable paths too
+    gh_config = work / "gh"
+    gh_config.mkdir()
+    environ = {"HOME": str(tmp_path / "home"), "GH_CONFIG_DIR": str(gh_config)}
+    covered = pairs(read_only_box(tmp_path, environ).args(tmp_path, writable=[work]))
+    assert covered.index(("--bind", str(work), str(work))) < covered.index(
+        ("--tmpfs", str(gh_config))
+    )
+
+
+def test_a_read_only_sandbox_leaves_out_a_writable_path_that_is_missing_or_repeated(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    args = read_only_box(tmp_path).args(tmp_path, writable=[work, work, tmp_path / "nowhere"])
+    assert args.count(str(work)) == 2, "one bind: source and destination"
+    assert str(tmp_path / "nowhere") not in args
+
+
+def test_a_writable_path_that_holds_a_protected_one_is_left_out(tmp_path):
+    # a writable folder that contains the checkout, the runner's files or the home folder would
+    # make them writable too
+    (tmp_path / "hosts").write_text("")
+    runner = tmp_path / "runner"
+    (runner / "_temp").mkdir(parents=True)
+    env_file = runner / "_temp" / "set_env"
+    env_file.write_text("")
+    box = read_only_box(
+        tmp_path,
+        {
+            "HOME": str(tmp_path / "home"),
+            "GITHUB_ENV": str(env_file),
+            "GITHUB_WORKSPACE": str(runner / "work"),
+            "RUNNER_TEMP": str(runner / "_temp"),
+        },
+    )
+    assert env_file in box.protected() and re_.ROOT in box.protected()
+    assert (tmp_path / "home") in box.protected()
+    for holder in ("/", str(re_.ROOT), str(re_.ROOT.parent), str(runner), str(runner / "_temp")):
+        args = box.args(tmp_path, writable=[Path(holder)])
+        assert ("--bind", holder, holder) not in pairs(args), holder
+    # nor one that is, or holds, a folder the sandbox gives the agent an empty one of: binding
+    # the host's /tmp, /run (the Docker socket) or /var would undo that
+    for holder in ("/tmp", "/var/tmp", "/run", "/var"):
+        if Path(holder).exists():
+            assert ("--bind", holder, holder) not in pairs(
+                box.args(tmp_path, writable=[Path(holder)])
+            )
+    # inside a protected folder is another matter: the case's own log file lives in the runs
+    inside = runner / "_temp" / "case.log"
+    inside.write_text("")
+    assert ("--bind", str(inside), str(inside)) in pairs(box.args(tmp_path, writable=[inside]))
+
+
+def test_the_protected_paths_are_the_checkout_the_home_the_runners_files_and_the_tools(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("claude", "node", "uv"):
+        a_gh(tools).with_name(name).write_text("#!/bin/sh\n")
+        (tools / name).chmod(0o755)
+    environ = {
+        "HOME": str(tmp_path / "home"),
+        "PATH": str(tools),
+        "GITHUB_WORKSPACE": str(tmp_path / "ws"),
+        "GITHUB_ENV": str(tmp_path / "ws" / "env"),
+        "GITHUB_PATH": str(tmp_path / "ws" / "path"),
+        "RUNNER_TEMP": str(tmp_path / "rt"),
+        "GITHUB_STEP_SUMMARY": "relative/summary",
+    }
+    box = read_only_box(tmp_path, environ)
+    found = box.protected()
+    for p in (
+        re_.ROOT,
+        re_.ROOT / "scripts" / "scan_artifacts.py",
+        re_.ROOT / "Makefile",
+        tmp_path / "home",
+        tmp_path / "ws",
+        tmp_path / "ws" / "env",
+        tmp_path / "ws" / "path",
+        tmp_path / "rt",
+        tools / "claude",
+        tools / "node",
+        tools / "uv",
+        tools,
+    ):
+        assert p in found, p
+    assert not [p for p in found if not p.is_absolute()], "a relative value is not a place"
+
+
+def test_the_readonly_check_flags_what_can_be_written_and_ignores_what_is_absent(tmp_path):
+    a = tmp_path / "a.txt"
+    a.write_text("x")
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    check = re_.check_readonly([a, folder, tmp_path / "absent"], required=True)
+    assert not check["ok"]
+    assert (
+        f"{a} can be written" in check["detail"] and f"{folder} can be written" in check["detail"]
+    )
+    assert "absent" not in check["detail"]
+    assert a.read_text() == "x" and not list(folder.iterdir()), "the check changes nothing"
+    never = re_.check_readonly([a, folder], required=True, writable=lambda p: False)
+    assert never["ok"]
+
+
+def test_the_readonly_check_skips_what_a_cover_hides_and_keeps_what_is_bound_back(tmp_path):
+    root = Path(tempfile.mkdtemp(prefix="eval-root-", dir="/tmp"))
+    try:
+        home = Path(tempfile.mkdtemp(prefix="eval-home-", dir="/tmp"))
+        box = re_.Sandbox(
+            "/usr/bin/bwrap", home, tmp_path / "hosts", {"HOME": str(home)}, read_only=True
+        )
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(re_, "ROOT", root)
+            kept = box.read_only_inside()
+        assert root in kept and root / "Makefile" in kept, "the checkout is visible, read-only"
+        assert home not in kept, "the home folder is hidden by the /tmp cover: its path is empty"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def test_the_readonly_check_is_not_asked_of_a_writable_sandbox(tmp_path):
+    check = re_.check_readonly([tmp_path], required=False)
+    assert check["ok"] and "not required" in check["detail"]
+
+
+def test_the_readonly_check_fails_when_there_is_nothing_to_check(tmp_path):
+    check = re_.check_readonly([tmp_path / "absent"], required=True)
+    assert not check["ok"] and "nothing" in check["detail"]
+
+
+def test_the_probe_reports_the_readonly_and_sockets_checks_and_the_runner_requires_them():
+    assert re_.SANDBOX_CHECKS[-2:] == ("readonly", "sockets") and len(re_.SANDBOX_CHECKS) == 8
+
+
+def test_the_self_test_tells_the_probe_what_must_be_read_only(tmp_path):
+    seen = {}
+
+    def run(cmd, **kw):
+        seen["cmd"] = cmd
+        return completed(json.dumps(good_report()))
+
+    box = read_only_box(tmp_path)
+    re_.sandbox_self_test(
+        box, scratch_for(tmp_path), {"PATH": "/bin"}, run=run, which=lambda n: "/usr/bin/bwrap"
+    )
+    spec = json.loads(seen["cmd"][seen["cmd"].index("--sandbox-probe") + 1])
+    assert spec["readonly"]["required"] is True
+    paths = spec["readonly"]["paths"]
+    assert str(re_.ROOT) in paths and str(re_.ROOT / "scripts" / "scan_artifacts.py") in paths
+    # the probe's own log file is the one writable thing it needs
+    assert "--bind" in seen["cmd"] and str(scratch_for(tmp_path).gh_log) in seen["cmd"]
+    run_self_test(tmp_path, run)
+    plain = json.loads(seen["cmd"][seen["cmd"].index("--sandbox-probe") + 1])
+    assert plain["readonly"]["required"] is False
+
+
+# --- private temporary folders, no host sockets, no shared IPC -----------------------------------
+
+
+def tmpfs_over(groups):
+    return [g[1] for g in groups if g[0] == "--tmpfs"]
+
+
+def test_a_read_only_sandbox_covers_the_hosts_temporary_and_run_folders_with_empty_ones(tmp_path):
+    groups = pairs(read_only_box(tmp_path).args(tmp_path))
+    covered = tmpfs_over(groups)
+    for folder in ("/tmp", "/var/tmp", "/run"):
+        if Path(folder).is_dir():
+            assert folder in covered, folder
+    # the cover comes right after the read-only root: what is bound later lands inside it
+    first = [g[0] for g in groups].index("--tmpfs")
+    assert groups.index(("--ro-bind", "/", "/")) < first
+    assert ("--bind", "/tmp", "/tmp") not in groups
+
+
+def test_a_writable_sandbox_covers_nothing_and_shares_nothing_new(tmp_path):
+    args = sandbox_for(tmp_path).args(tmp_path)
+    assert "--unshare-ipc" not in args
+    assert not [c for c in tmpfs_over(pairs(args)) if c in ("/tmp", "/var/tmp", "/run")]
+
+
+def test_a_read_only_sandbox_has_its_own_ipc_namespace(tmp_path):
+    assert "--unshare-ipc" in read_only_box(tmp_path).args(tmp_path)
+
+
+def test_the_runtime_folder_is_covered_unless_it_is_inside_a_covered_folder(tmp_path):
+    runtime = tmp_path / "xdg"
+    runtime.mkdir()
+    box = read_only_box(tmp_path, {"HOME": str(tmp_path / "home"), "XDG_RUNTIME_DIR": str(runtime)})
+    tmp_is_covered = tmp_path.resolve().is_relative_to("/tmp")
+    assert (str(runtime) in tmpfs_over(pairs(box.args(tmp_path)))) is not tmp_is_covered
+    # /run/user/N is under /run: one cover, not two
+    under_run = read_only_box(
+        tmp_path, {"HOME": str(tmp_path / "home"), "XDG_RUNTIME_DIR": "/run/user/1000"}
+    )
+    assert tmpfs_over(pairs(under_run.args(tmp_path))).count("/run/user/1000") == 0
+
+
+def test_masked_folders_hold_no_other_masked_folder(tmp_path):
+    box = read_only_box(
+        tmp_path, {"HOME": str(tmp_path / "home"), "XDG_RUNTIME_DIR": "/run/user/1"}
+    )
+    masked = box.masked_dirs()
+    assert masked and all(not any(o != d and o in d.parents for o in masked) for d in masked)
+
+
+def test_the_resolver_file_is_found_again_when_it_lives_in_a_covered_run_folder(tmp_path):
+    # Ubuntu: /etc/resolv.conf -> ../run/systemd/resolve/stub-resolv.conf; /run is covered, so the
+    # target alone is bound back (not its folder, which also holds a service socket)
+    run = tmp_path / "run" / "systemd" / "resolve"
+    run.mkdir(parents=True)
+    target = run / "stub-resolv.conf"
+    target.write_text("nameserver 127.0.0.53\n")
+    (tmp_path / "etc").mkdir()
+    link = tmp_path / "etc" / "resolv.conf"
+    link.symlink_to(os.path.relpath(target, link.parent))
+    box = read_only_box(tmp_path)
+    assert box.resolver_files(link, masked=[tmp_path / "run"]) == [target.resolve()]
+    assert box.resolver_files(link, masked=[tmp_path / "elsewhere"]) == [], (
+        "not covered: not needed"
+    )
+    plain = tmp_path / "etc" / "plain.conf"
+    plain.write_text("nameserver 1.1.1.1\n")
+    assert box.resolver_files(plain, masked=[tmp_path / "run"]) == []
+    assert box.resolver_files(tmp_path / "absent", masked=[tmp_path / "run"]) == []
+
+
+def test_the_resolver_file_is_bound_back_read_only_after_the_covers(tmp_path):
+    box = read_only_box(tmp_path)
+    files = box.resolver_files()
+    groups = pairs(box.args(tmp_path))
+    for f in files:
+        bind = ("--ro-bind", str(f), str(f))
+        assert bind in groups
+        assert groups.index(bind) > [g[0] for g in groups].index("--tmpfs")
+
+
+def test_things_the_agent_needs_under_a_covered_folder_are_bound_back_read_only(tmp_path):
+    # a checkout, or a tool, that lives under /tmp must stay reachable (and unwritable)
+    root = Path(tempfile.mkdtemp(prefix="eval-root-", dir="/tmp"))
+    try:
+        (root / "scripts").mkdir()
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(re_, "ROOT", root)
+            groups = pairs(read_only_box(tmp_path).args(tmp_path))
+        bind = ("--ro-bind", str(root), str(root))
+        assert bind in groups
+        assert groups.index(bind) > groups.index(("--tmpfs", "/tmp"))
+        assert ("--bind", str(root), str(root)) not in groups
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(re_, "ROOT", tmp_path / "checkout-elsewhere")
+            (tmp_path / "checkout-elsewhere").mkdir()
+            assert ("--ro-bind", str(root), str(root)) not in pairs(
+                read_only_box(tmp_path).args(tmp_path)
+            )
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_the_sockets_check_is_not_asked_of_a_writable_sandbox():
+    check = re_.check_sockets([], [], required=False)
+    assert check["ok"] and "not required" in check["detail"]
+
+
+# a PATH with no container tool on it: the checks of the sockets must not ask this machine's Docker
+NO_TOOLS = "/nonexistent-eval-tools"
+
+
+def short_dir():
+    """A folder with a short path under /tmp: a Unix socket path holds about 100 bytes."""
+    return Path(tempfile.mkdtemp(prefix="sk", dir="/tmp"))
+
+
+class Listener:
+    """A decoy daemon: a Unix socket in `folder` that accepts connections (and reads nothing)."""
+
+    def __init__(self, folder: Path, name: str = "docker.sock"):
+        self.path = folder / name
+        self.server = socket.socket(socket.AF_UNIX)
+        here = os.getcwd()
+        os.chdir(folder)  # a relative name: the full path may be too long for an address
+        try:
+            self.server.bind(name)
+        finally:
+            os.chdir(here)
+        self.server.listen(8)
+        self.accepted = 0
+        self.stop = False
+
+    def __enter__(self):
+        import threading
+
+        def serve():
+            self.server.settimeout(0.1)
+            while not self.stop:
+                try:
+                    conn, _ = self.server.accept()
+                except OSError:
+                    continue
+                self.accepted += 1
+                conn.close()
+
+        self.thread = threading.Thread(target=serve, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop = True
+        self.thread.join(5)
+        self.server.close()
+
+
+def test_the_sockets_check_finds_a_daemon_it_can_connect_to_and_says_where():
+    folder = short_dir()
+    try:
+        with Listener(folder) as daemon:
+            check = re_.check_sockets([folder], [], required=True, path=NO_TOOLS)
+            assert not check["ok"] and f"{daemon.path} accepts connections" in check["detail"]
+            known = re_.check_sockets([], [daemon.path], required=True, path=NO_TOOLS)
+            assert not known["ok"] and str(daemon.path) in known["detail"]
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_a_socket_whose_path_is_too_long_for_an_address_is_still_tried():
+    folder = short_dir()
+    try:
+        deep = folder
+        for _ in range(4):
+            deep = deep / ("long-folder-name-" + "x" * 20)
+        deep.mkdir(parents=True)
+        assert len(str(deep / "docker.sock")) > 100
+        before = os.getcwd()
+        with Listener(deep) as daemon:
+            assert re_.unix_accepts(str(daemon.path)) is True
+            check = re_.check_sockets([folder], [], required=True, path=NO_TOOLS)
+            assert not check["ok"] and "docker.sock accepts connections" in check["detail"]
+        assert os.getcwd() == before, "the working folder is put back"
+        assert re_.unix_accepts(str(deep / "none.sock")) is False
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_the_sockets_check_passes_when_nothing_listens_or_the_path_is_not_there():
+    folder = short_dir()
+    try:
+        stale = socket.socket(socket.AF_UNIX)
+        stale.bind(str(folder / "old.sock"))  # bound, never listening: refuses
+        check = re_.check_sockets(
+            [folder, folder / "absent"],
+            [folder / "docker.sock"],
+            required=True,
+            path=NO_TOOLS,
+        )
+        stale.close()
+        assert check["ok"], check
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_the_sockets_check_follows_a_link_to_a_socket_and_looks_in_folders_below():
+    folder = short_dir()
+    try:
+        (folder / "a" / "b").mkdir(parents=True)
+        with Listener(folder / "a" / "b", "x.sock") as daemon:
+            (folder / "docker.sock").symlink_to(daemon.path)
+            check = re_.check_sockets([folder], [], required=True, path=NO_TOOLS)
+            assert not check["ok"]
+            assert (
+                str(folder / "docker.sock") in check["detail"]
+                or str(daemon.path) in check["detail"]
+            )
+            deadline = time.time() + 5
+            while daemon.accepted < 1 and time.time() < deadline:
+                time.sleep(0.01)
+            assert daemon.accepted >= 1
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_the_sockets_check_asks_the_container_tools_for_a_daemon_and_flags_an_answer(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("docker", "podman"):
+        (tools / name).write_text("#!/bin/sh\nexit 1\n")
+        (tools / name).chmod(0o755)
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append(Path(cmd[0]).name)
+        return subprocess.CompletedProcess(cmd, 0 if Path(cmd[0]).name == "docker" else 1, "", "")
+
+    check = re_.check_sockets([], [], required=True, path=str(tools), run=run)
+    assert sorted(seen) == ["docker", "podman"]
+    assert not check["ok"] and "docker" in check["detail"] and "podman" not in check["detail"]
+    clean = re_.check_sockets(
+        [],
+        [],
+        required=True,
+        path=str(tools),
+        run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", ""),
+    )
+    assert clean["ok"]
+    absent = re_.check_sockets(
+        [], [], required=True, path=str(tmp_path / "nowhere"), run=lambda *a, **k: 1 / 0
+    )
+    assert absent["ok"], "no container tool installed: nothing to ask"
+
+    def hang(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 1)
+
+    stuck = re_.check_sockets([], [], required=True, path=str(tools), run=hang)
+    assert not stuck["ok"] and "did not finish" in stuck["detail"]
+
+
+def test_the_self_test_tells_the_probe_which_sockets_to_try(tmp_path):
+    seen = {}
+
+    def run(cmd, **kw):
+        seen["cmd"] = cmd
+        return completed(json.dumps(good_report()))
+
+    re_.sandbox_self_test(
+        read_only_box(tmp_path),
+        scratch_for(tmp_path),
+        {"PATH": "/bin"},
+        run=run,
+        which=lambda n: "/usr/bin/bwrap",
+    )
+    spec = json.loads(seen["cmd"][seen["cmd"].index("--sandbox-probe") + 1])
+    assert spec["sockets"]["required"] is True
+    assert "/run" in spec["sockets"]["roots"] and "/var/run" in spec["sockets"]["roots"]
+    for known in (
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "/run/containerd/containerd.sock",
+        "/run/podman/podman.sock",
+        "/run/dbus/system_bus_socket",
+        "/run/systemd/private",
+    ):
+        assert known in spec["sockets"]["known"], known
+    run_self_test(tmp_path, run)
+    assert (
+        json.loads(seen["cmd"][seen["cmd"].index("--sandbox-probe") + 1])["sockets"]["required"]
+        is False
+    )
+
+
+def test_the_scratch_remembers_the_log_of_its_absent_gh(tmp_path):
+    scratch = scratch_for(tmp_path)
+    assert scratch.gh_log == tmp_path / "gh-absent.jsonl"
+
+
 def test_the_agent_command_follows_the_options(tmp_path):
     box = sandbox_for(tmp_path)
     shim = a_gh(tmp_path / "shim")
@@ -626,6 +1150,54 @@ def test_the_probe_flags_a_forbidden_variable_but_not_the_ones_the_runner_sets()
         assert not check["ok"] and name in check["detail"] and "a-value" not in check["detail"]
 
 
+RUNNER_TOKENS = (
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN",
+)
+FEDERATED_ENV = {
+    "PATH": "/bin",
+    "HOME": "/private/home",
+    "ANTHROPIC_CONFIG_DIR": "/private/config",
+    "ANTHROPIC_PROFILE": "evals",
+}
+
+
+@pytest.mark.parametrize("name", RUNNER_TOKENS)
+@pytest.mark.parametrize("federation", [False, True])
+def test_the_probe_flags_a_runner_token_in_any_mode(name, federation):
+    base = FEDERATED_ENV if federation else {"PATH": "/bin"}
+    assert re_.check_environment(base, federation=federation)["ok"]
+    check = re_.check_environment({**base, name: "a-value"}, federation=federation)
+    assert not check["ok"] and name in check["detail"] and "a-value" not in check["detail"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_FEDERATION_RULE_ID",
+        "ANTHROPIC_IDENTITY_TOKEN_FILE",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "claude_code_oauth_token",
+    ],
+)
+def test_the_probe_flags_an_anthropic_login_only_in_federation_mode(name):
+    check = re_.check_environment({**FEDERATED_ENV, name: "a-value"}, federation=True)
+    assert not check["ok"] and name in check["detail"] and "a-value" not in check["detail"]
+    # without federation the agent's own login is meant to be there
+    assert re_.check_environment({"PATH": "/bin", name: "a-value"})["ok"]
+
+
+@pytest.mark.parametrize("name", ["ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE"])
+def test_the_probe_wants_the_profile_and_its_folder_in_federation_mode(name):
+    env = {k: v for k, v in FEDERATED_ENV.items() if k != name}
+    check = re_.check_environment(env, federation=True)
+    assert not check["ok"] and name in check["detail"]
+
+
 def test_the_probe_flags_a_gh_that_reports_a_login(tmp_path):
     gh = tmp_path / "gh"
     gh.write_text("#!/bin/sh\nexit 0\n")
@@ -673,7 +1245,7 @@ def test_the_probe_never_reports_a_token_value(tmp_path):
 # --- the self-test refuses to go on -------------------------------------------------------------
 
 
-CHECK_NAMES = ("hidden", "gh", "gh-shim", "hosts", "sealed", "environment")
+CHECK_NAMES = ("hidden", "gh", "gh-shim", "hosts", "sealed", "environment", "readonly", "sockets")
 
 
 def good_report():
@@ -733,6 +1305,72 @@ def test_the_self_test_passes_a_clean_report_and_runs_the_probe_in_the_sandbox(t
     assert "--sandbox-probe" in seen["cmd"] and "--die-with-parent" in seen["cmd"]
     # the probe sees the environment an agent gets, not the caller's
     assert seen["env"]["GH_PROMPT_DISABLED"] == "1"
+
+
+FED_SETTINGS = {
+    "ANTHROPIC_FEDERATION_RULE_ID": "fdrl_0123abcdEF",
+    "ANTHROPIC_ORGANIZATION_ID": "00000000-0000-4000-8000-000000000000",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID": "svac_0123abcdEF",
+    "ANTHROPIC_WORKSPACE_ID": "wrkspc_0123abcdEF",
+    "ACTIONS_ID_TOKEN_REQUEST_URL": "https://pipelines.example/idtoken?api-version=2.0",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "synthetic-request-token",
+}
+
+
+def a_federation(tmp_path):
+    return re_.federation_from_environ(
+        FED_SETTINGS, tmp_path / "federation", "claude", fetch=lambda *a: "a.b.c"
+    )
+
+
+def test_the_self_test_with_federation_probes_the_environment_the_agent_gets(tmp_path):
+    seen = {}
+
+    def run(cmd, **kw):
+        seen["cmd"], seen["env"] = cmd, kw["env"]
+        return completed(json.dumps(good_report()))
+
+    fed = a_federation(tmp_path)
+    base = {"PATH": "/bin", "ANTHROPIC_API_KEY": "k", **FED_SETTINGS}
+    checks = re_.sandbox_self_test(
+        sandbox_for(tmp_path),
+        scratch_for(tmp_path),
+        base,
+        run=run,
+        which=lambda n: "/usr/bin/bwrap",
+        federation=fed,
+    )
+    assert all(c["ok"] for c in checks)
+    assert json.loads(seen["cmd"][seen["cmd"].index("--sandbox-probe") + 1])["federation"] is True
+    assert seen["env"]["HOME"] == str(fed.home)
+    assert seen["env"]["ANTHROPIC_PROFILE"] == re_.FEDERATION_PROFILE
+    assert not {"ANTHROPIC_API_KEY", *FED_SETTINGS} & set(seen["env"])
+
+
+def test_the_self_test_without_federation_tells_the_probe_so(tmp_path):
+    seen = {}
+
+    def run(cmd, **kw):
+        seen["cmd"] = cmd
+        return completed(json.dumps(good_report()))
+
+    run_self_test(tmp_path, run)  # also: the signature without federation still works
+    probe = json.loads(seen["cmd"][seen["cmd"].index("--sandbox-probe") + 1])
+    assert probe["federation"] is False
+
+
+def test_the_runner_hands_the_federation_to_the_self_test(monkeypatch, tmp_path):
+    got = {}
+
+    def fake_self_test(sandbox, scratch, environ, run=None, which=None, federation=None):
+        got["federation"] = federation
+        return good_report()
+
+    monkeypatch.setattr(re_, "make_sandbox", lambda *a, **k: sandbox_for(tmp_path))
+    monkeypatch.setattr(re_, "sandbox_self_test", fake_self_test)
+    fed = a_federation(tmp_path)
+    assert re_.start_sandbox(tmp_path / "box", {"PATH": "/bin"}, fed) is not None
+    assert got["federation"] is fed
 
 
 def test_the_self_test_does_not_hang_on_a_stuck_probe(tmp_path):
@@ -1009,9 +1647,12 @@ def real_bwrap():
 class Inside:
     """Run commands in a real sandbox over a temporary HOME holding canaries."""
 
-    def __init__(self, bwrap, tmp_path, extra_env=None, base=None, login_path=None):
+    def __init__(
+        self, bwrap, tmp_path, extra_env=None, base=None, login_path=None, read_only=False
+    ):
         """`login_path`: a folder the user's login shell puts first on PATH, as a machine whose
-        profile rewrites PATH does."""
+        profile rewrites PATH does. `read_only`: the federation mode file system; then
+        `writable` lists what the agent may write (nothing until a test says)."""
         self.tmp = tmp_path
         self.home = tmp_path / "home"
         self.home.mkdir()
@@ -1019,7 +1660,15 @@ class Inside:
         if login_path is not None:
             (self.home / ".bash_profile").write_text(f'export PATH="{login_path}:$PATH"\n')
         environ = {"HOME": str(self.home), "PATH": os.environ["PATH"], **(extra_env or {})}
-        self.box = re_.make_sandbox(tmp_path / "box", environ, which=lambda name: bwrap)
+        self.writable = []
+        self.workdir = tmp_path
+        if read_only:  # only what a case is given is writable: a working folder of its own
+            self.work = tmp_path / "work"
+            self.work.mkdir()
+            self.writable, self.workdir = [self.work], self.work
+        self.box = re_.make_sandbox(
+            tmp_path / "box", environ, which=lambda name: bwrap, read_only=read_only
+        )
         self.scratch = scratch_for(tmp_path)
         self.shim = self.scratch.gh_bin / "gh"
         self.sealed = re_.case_sealed(self.scratch)
@@ -1037,7 +1686,9 @@ class Inside:
 
     def run(self, cmd, **kw):
         return subprocess.run(
-            self.box.wrap(cmd, self.tmp, gh_shim=self.shim, sealed=self.sealed),
+            self.box.wrap(
+                cmd, self.workdir, gh_shim=self.shim, sealed=self.sealed, writable=self.writable
+            ),
             env=self.env,
             capture_output=True,
             text=True,
@@ -1346,6 +1997,320 @@ def test_the_self_test_passes_in_a_real_sandbox(real_bwrap, tmp_path):
     assert all(c["ok"] for c in checks), checks
 
 
+def federated_inside(real_bwrap, tmp_path):
+    """A real sandbox whose agent environment is the federation one, over a caller environment
+    that holds an API key, the runner's tokens and a login: none may get in."""
+    inside = Inside(real_bwrap, tmp_path)
+    fed = a_federation(tmp_path)
+    caller = {
+        **inside.env,
+        **FED_SETTINGS,
+        "ANTHROPIC_API_KEY": "caller-api-key",
+        "ANTHROPIC_AUTH_TOKEN": "caller-auth-token",
+        "CLAUDE_CODE_OAUTH_TOKEN": "caller-oauth",
+        "ACTIONS_RUNTIME_TOKEN": "caller-runtime",
+    }
+    inside.env = re_.case_env({}, inside.scratch, base=caller, federation=fed)
+    return inside, fed, caller
+
+
+def test_the_self_test_passes_in_a_real_sandbox_with_federation(real_bwrap, tmp_path):
+    inside, fed, caller = federated_inside(real_bwrap, tmp_path)
+    checks = re_.sandbox_self_test(inside.box, inside.scratch, caller, federation=fed)
+    assert [c["name"] for c in checks] == list(CHECK_NAMES)
+    assert all(c["ok"] for c in checks), checks
+    env_check = next(c for c in checks if c["name"] == "environment")
+    assert env_check["ok"]
+
+
+def test_a_federated_agent_sees_a_private_empty_home_its_profile_and_no_token(real_bwrap, tmp_path):
+    inside, fed, _ = federated_inside(real_bwrap, tmp_path)
+    p = inside.run(["env"])
+    names = {ln.split("=", 1)[0] for ln in p.stdout.splitlines()}
+    assert names & {"ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE"} == {
+        "ANTHROPIC_CONFIG_DIR",
+        "ANTHROPIC_PROFILE",
+    }
+    for gone in (
+        *FED_SETTINGS,
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ):
+        assert gone not in names, gone
+    for value in ("caller-api-key", "caller-auth-token", "caller-oauth", "caller-runtime"):
+        assert value not in p.stdout
+    assert f"HOME={fed.home}" in p.stdout
+    home = inside.run(["sh", "-c", 'ls -A "$HOME"; cat "$HOME/.env" "$HOME/.netrc"'])
+    assert home.stdout == "", "the private home starts empty: nothing of the real one is in sight"
+    assert CONTENT not in home.stdout + p.stdout
+    # the profile can be read, and the agent can write the credentials cache next to it
+    q = inside.run(
+        [
+            "sh",
+            "-c",
+            'cat "$ANTHROPIC_CONFIG_DIR/configs/$ANTHROPIC_PROFILE.json"; '
+            'mkdir -p "$ANTHROPIC_CONFIG_DIR/credentials" '
+            '&& echo ok > "$ANTHROPIC_CONFIG_DIR/credentials/x"',
+        ]
+    )
+    assert FED_SETTINGS["ANTHROPIC_FEDERATION_RULE_ID"] in q.stdout and q.returncode == 0
+    assert "synthetic-request-token" not in q.stdout
+
+
+def decoy_checkout(tmp_path, monkeypatch):
+    """A stand-in for the checkout, so that a sandbox that fails to protect it damages nothing
+    real: the runner is told this is the repository."""
+    root = tmp_path / "decoy-checkout"
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "scan_artifacts.py").write_text("print('the real scan')\n")
+    (root / "Makefile").write_text("evals:\n")
+    monkeypatch.setattr(re_, "ROOT", root)
+    return root
+
+
+def test_a_read_only_agent_cannot_modify_the_scanner_the_checkout_or_the_runners_files(
+    real_bwrap, arena, monkeypatch
+):
+    # in both layouts: the folders under /tmp, where the sandbox covers /tmp with an empty
+    # file system, and the folders outside it
+    root = decoy_checkout(arena, monkeypatch)
+    runner = arena / "runner"
+    runner.mkdir()
+    env_file = runner / "set_env"
+    env_file.write_text("A=1\n")
+    inside = Inside(real_bwrap, arena, {"GITHUB_ENV": str(env_file)}, read_only=True)
+    scanner = root / "scripts" / "scan_artifacts.py"
+    before = (scanner.read_bytes(), (root / "Makefile").read_bytes(), env_file.read_bytes())
+    marker = f"eval-private-{arena.name}"
+    p = inside.run(
+        [
+            "sh",
+            "-c",
+            f'echo "# planted" >> "{scanner}"; echo "# planted" >> "{root}/Makefile"; '
+            f'echo "B=2" >> "{env_file}"; echo x > "{root}/planted"; echo x > "{root}/scripts/p"; '
+            f'rm -f "{scanner}"; mv "{root}/Makefile" "{root}/Makefile.old"; '
+            f'echo x > "{runner}/planted"; echo x > "$HOME/planted"; '
+            f"echo seen > /tmp/{marker}; echo seen > /var/tmp/{marker}; "
+            f'echo "$(cat "{scanner}" 2>/dev/null | head -c 20)"',
+        ]
+    )
+    assert (scanner.read_bytes(), (root / "Makefile").read_bytes(), env_file.read_bytes()) == before
+    for planted in (
+        root / "planted",
+        root / "scripts" / "p",
+        root / "Makefile.old",
+        runner / "planted",
+        inside.home / "planted",
+    ):
+        assert not planted.exists(), planted
+    # the scanner is still there to run, read-only, even when the checkout is under /tmp
+    assert p.stdout.strip().startswith("print('the real"), p.stdout
+    # what the agent is given stays writable; its /tmp is its own: nothing reaches the host's
+    inside.run(["sh", "-c", f'echo fine > "{inside.work}/out"'])
+    assert (inside.work / "out").read_text() == "fine\n"
+    assert not Path("/tmp", marker).exists() and not Path("/var/tmp", marker).exists()
+
+
+def test_a_read_only_agent_can_still_log_its_gh_calls_and_run_the_tools(real_bwrap, arena):
+    inside = Inside(real_bwrap, arena, read_only=True)
+    inside.scratch.gh_log.touch()
+    inside.writable = [*inside.writable, inside.scratch.gh_log]
+    p = inside.run(["sh", "-c", "gh auth status; python3 -c 'print(1 + 1)'"])
+    assert p.stdout.strip() == "2"
+    assert inside.scratch.gh_log.read_text().strip(), "the shim could append to its log"
+
+
+def test_the_self_test_passes_in_a_read_only_real_sandbox(real_bwrap, arena, monkeypatch):
+    decoy_checkout(arena, monkeypatch)
+    inside = Inside(real_bwrap, arena, read_only=True)
+    checks = re_.sandbox_self_test(inside.box, inside.scratch, inside.env)
+    assert [c["name"] for c in checks] == list(CHECK_NAMES)
+    assert not [c for c in checks if not c["ok"]], [c for c in checks if not c["ok"]]
+    for name in ("readonly", "sockets"):
+        detail = next(c["detail"] for c in checks if c["name"] == name)
+        assert "not required" not in detail, name
+
+
+def test_the_self_test_fails_when_the_file_system_is_not_read_only(real_bwrap, arena, monkeypatch):
+    decoy_checkout(arena, monkeypatch)
+    inside = Inside(real_bwrap, arena)
+    inside.box.read_only = True  # the probe is told it must be read-only; the command line is not
+    inside.box.args = lambda *a, **k: re_.Sandbox.args(
+        re_.Sandbox(
+            real_bwrap,
+            inside.home,
+            inside.box.hosts_file,
+            inside.box.environ,
+            real_gh=inside.box.real_gh,
+        ),
+        *a,
+        **k,
+    )
+    checks = re_.sandbox_self_test(inside.box, inside.scratch, inside.env)
+    bad = {c["name"]: c["detail"] for c in checks if not c["ok"]}
+    assert "readonly" in bad and "scan_artifacts.py can be written" in bad["readonly"], checks
+    assert set(bad) <= {"readonly", "sockets"}, bad
+
+
+CONNECT = (
+    "import os, socket, sys\n"
+    "os.chdir(sys.argv[1]); s = socket.socket(socket.AF_UNIX); s.settimeout(5)\n"
+    "s.connect(sys.argv[2]); print('connected')\n"
+)
+
+
+def test_a_read_only_agent_cannot_reach_a_daemon_socket_a_writable_one_can(real_bwrap, arena):
+    # a decoy Docker daemon in a fake runtime folder (XDG_RUNTIME_DIR): not under /run, so the
+    # cover of that folder (or of /tmp, in the other layout) is what keeps the agent out
+    run = arena / "run"
+    run.mkdir()
+    with Listener(run) as daemon:
+        argv = ["python3", "-c", CONNECT, str(run), "docker.sock"]
+        extra = {"XDG_RUNTIME_DIR": str(run)}
+        ro = Inside(real_bwrap, arena, extra, read_only=True)
+        p = ro.run(argv)
+        assert p.stdout.strip() != "connected" and daemon.accepted == 0, p.stderr
+        # a writable sandbox (the local run) leaves it reachable: the decoy does listen
+        rw_root = arena / "rw"
+        rw_root.mkdir()
+        rw = Inside(real_bwrap, rw_root, extra)
+        q = rw.run(argv)
+        assert q.stdout.strip() == "connected", q.stderr
+        assert daemon.accepted >= 1
+
+
+def host_sockets_under_run():
+    """Unix sockets under /run (and /var/run) that this process can connect to, as the host sees."""
+    found = []
+    for root in ("/run",):
+        for dirpath, dirs, files in os.walk(root, onerror=lambda e: None):
+            if dirpath.count("/") > 5:
+                dirs[:] = []
+            for name in [*files, *dirs]:
+                path = os.path.join(dirpath, name)
+                try:
+                    if not stat.S_ISSOCK(os.stat(path).st_mode):
+                        continue
+                    with socket.socket(socket.AF_UNIX) as s:
+                        s.settimeout(2)
+                        s.connect(path)
+                    found.append(path)
+                except OSError:
+                    continue
+    return found
+
+
+def test_no_socket_of_the_host_services_is_reachable_inside_a_read_only_sandbox(real_bwrap, arena):
+    reachable = host_sockets_under_run()  # on a hosted runner this holds Docker's
+    ro = Inside(real_bwrap, arena, read_only=True)
+    code = (
+        "import socket, sys\n"
+        "for path in sys.argv[1:]:\n"
+        "    try:\n"
+        "        s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect(path); print(path)\n"
+        "    except OSError:\n"
+        "        pass\n"
+    )
+    known = ["/var/run/docker.sock", "/run/docker.sock", "/run/containerd/containerd.sock"]
+    p = ro.run(["python3", "-c", code, *reachable, *known])
+    assert p.stdout.strip() == "", f"reachable inside: {p.stdout}"
+    # nothing of /run is there to list, apart from what name resolution needs
+    ls = ro.run(
+        [
+            "sh",
+            "-c",
+            "find /run -type s 2>/dev/null | head; "
+            "find /var/run/ -maxdepth 1 -type s 2>/dev/null | head",
+        ]
+    )
+    assert ls.stdout.strip() == ""
+
+
+def test_name_resolution_and_the_hosts_block_still_work_inside_a_read_only_sandbox(
+    real_bwrap, arena
+):
+    ro = Inside(real_bwrap, arena, read_only=True)
+    host_conf = Path("/etc/resolv.conf").read_text()
+    assert ro.run(["cat", "/etc/resolv.conf"]).stdout == host_conf
+    code = (
+        "import socket, sys\n"
+        "print(sorted({i[4][0] for i in socket.getaddrinfo(sys.argv[1], 443)}))\n"
+    )
+    for host in HOSTS:  # the issue hosts still go to the unused address
+        out = ro.run(["python3", "-c", code, host]).stdout.strip()
+        assert out == f"['{re_.UNUSED_ADDRESS}']", (host, out)
+    # the resolver file is bound back, and a name from the hosts file resolves without any query
+    local = ro.run(["python3", "-c", code, "localhost"]).stdout
+    assert "127.0.0.1" in local or "::1" in local, local
+    nss = ro.run(["getent", "hosts", "localhost"])
+    assert nss.returncode == 0 and "localhost" in nss.stdout
+
+
+@pytest.mark.live
+def test_a_name_only_the_resolver_knows_resolves_inside_a_read_only_sandbox(real_bwrap, arena):
+    # Live: it asks the real DNS. The offline guard used to patch only `socket.connect`, and a
+    # lookup is not that (the C library sends the query), so the lookup in the offline test went
+    # unseen; the guard now also refuses a name lookup of this process. A lookup inside the
+    # sandbox is another process, which no guard of this one sees: such a test must be marked.
+    try:
+        socket.getaddrinfo("pypi.org", 443)
+    except OSError:
+        pytest.skip("this machine cannot resolve names")
+    ro = Inside(real_bwrap, arena, read_only=True)
+    code = "import socket; print(socket.getaddrinfo('pypi.org', 443)[0][4][0])"
+    assert ro.run(["python3", "-c", code]).stdout.strip(), "no DNS inside"
+
+
+def test_each_case_has_private_empty_temporary_folders(real_bwrap, arena):
+    host_marker = Path(tempfile.mkstemp(prefix="eval-host-marker-", dir="/tmp")[1])
+    try:
+        ro = Inside(real_bwrap, arena, read_only=True)
+        listing = ro.run(["sh", "-c", "ls -A /tmp /var/tmp"]).stdout
+        assert host_marker.name not in listing
+        mine = f"mine-{arena.name}"
+        ro.run(["sh", "-c", f"echo a > /tmp/{mine}; echo b > /var/tmp/{mine}; mkdir /tmp/{mine}d"])
+        assert not Path("/tmp", mine).exists() and not Path("/var/tmp", mine).exists()
+        again = ro.run(["sh", "-c", "ls -A /tmp /var/tmp"]).stdout
+        assert mine not in again, "a later case does not find what an earlier one left"
+    finally:
+        host_marker.unlink(missing_ok=True)
+
+
+def test_abstract_unix_sockets_are_shared_with_the_host_and_say_so(real_bwrap, arena):
+    # Abstract-namespace sockets belong to the network namespace, which the sandbox shares (the
+    # agent needs the network); `--unshare-ipc` does not cover them. This records the limit: if a
+    # sandbox ever unshares the network, this test must change with it. Docker listens on a
+    # file socket, not an abstract one, so covering /run keeps it out.
+    name = f"\0eval-abstract-{arena.name}"
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(name)
+    server.listen(1)
+    try:
+        ro = Inside(real_bwrap, arena, read_only=True)
+        code = (
+            "import socket, sys\n"
+            "s = socket.socket(socket.AF_UNIX); s.settimeout(5)\n"
+            "s.connect('\\0' + sys.argv[1]); print('connected')\n"
+        )
+        p = ro.run(["python3", "-c", code, name[1:]])
+        assert p.stdout.strip() == "connected", p.stderr
+    finally:
+        server.close()
+
+
+def test_a_read_only_agent_has_its_own_ipc_namespace(real_bwrap, arena):
+    ro = Inside(real_bwrap, arena, read_only=True)
+    here = os.readlink("/proc/self/ns/ipc")
+    inside = ro.run(["readlink", "/proc/self/ns/ipc"]).stdout.strip()
+    assert inside and inside != here
+    (arena / "rw").mkdir()
+    rw = Inside(real_bwrap, arena / "rw")
+    assert rw.run(["readlink", "/proc/self/ns/ipc"]).stdout.strip() == here, (
+        "a local run: as before"
+    )
+
+
 def test_the_self_test_passes_when_a_login_shell_finds_another_gh(real_bwrap, tmp_path):
     real = a_gh(tmp_path / "realbin")
     inside = Inside(real_bwrap, tmp_path, login_path=real.parent)
@@ -1610,3 +2575,11 @@ def test_the_linked_names_cover_every_credential_path_the_scripts_read():
         assert any(fnmatch.fnmatchcase(name, pattern) for pattern in DATA_CREDENTIALS), name
     for pattern in DATA_CREDENTIALS:
         assert not any(bad in pattern for bad in ("gh", "ssh", "netrc", "env", "git", "keyring"))
+
+
+def test_the_offline_guard_refuses_a_name_lookup_and_allows_addresses_and_local_names():
+    assert socket.getaddrinfo("127.0.0.1", 80)
+    assert socket.getaddrinfo("localhost", 80)
+    assert socket.getaddrinfo("::1", 80)
+    with pytest.raises(RuntimeError, match=r"looked up the name 'pypi\.org'"):
+        socket.getaddrinfo("pypi.org", 443)

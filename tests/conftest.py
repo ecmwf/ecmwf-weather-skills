@@ -2,10 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import fnmatch
 import importlib.util
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -101,6 +104,32 @@ def _no_issue_service_access(request, monkeypatch, tmp_path_factory):
     monkeypatch.setenv("ECMWF_WEATHER_JIRA_URL", run_evals.closed_loopback_url())
 
 
+ARENA_LAYOUTS = ("under-slash-tmp", "outside-slash-tmp")
+
+
+@pytest.fixture(params=ARENA_LAYOUTS)
+def arena(request):
+    """A directory a test allocates itself, in each of the two layouts the eval sandbox meets:
+    under /tmp (where pytest puts temporary folders by default, and where the sandbox gives every
+    case a private empty temporary file system), and outside it (a TMPDIR elsewhere, a checkout
+    in the home folder). A test that builds a sandbox around its own folders uses this, not
+    `tmp_path`, so it proves both."""
+    if request.param == "under-slash-tmp":
+        base = Path(tempfile.mkdtemp(prefix="eval-arena-", dir="/tmp"))
+        parent = None
+    else:
+        parent = REAL_HOME / ".cache" / "ecmwf-eval-tests"
+        if str(parent).startswith(("/tmp/", "/var/tmp/")):
+            pytest.skip("the home folder is itself under /tmp: no layout outside it here")
+        parent.mkdir(parents=True, exist_ok=True)
+        base = Path(tempfile.mkdtemp(prefix="arena-", dir=parent))
+    yield base.resolve()
+    shutil.rmtree(base, ignore_errors=True)
+    if parent is not None:
+        with contextlib.suppress(OSError):
+            parent.rmdir()
+
+
 @pytest.fixture
 def fixtures() -> Path:
     return FIXTURES
@@ -119,6 +148,8 @@ def _no_network_unless_live(request, monkeypatch):
     real = socket.socket.connect
 
     def guarded(self, address):
+        if self.family == socket.AF_UNIX:  # a file on this machine, not the network
+            return real(self, address)
         host = address[0] if isinstance(address, tuple) else address
         if host not in ("127.0.0.1", "::1", "localhost") and not str(host).startswith("/"):
             raise RuntimeError(
@@ -128,3 +159,23 @@ def _no_network_unless_live(request, monkeypatch):
         return real(self, address)
 
     monkeypatch.setattr(socket.socket, "connect", guarded)
+
+    # A name lookup is not a `connect` (the C library sends the query itself), so it needs its own
+    # guard: only addresses and the local names resolve offline.
+    import ipaddress
+
+    real_lookup = socket.getaddrinfo
+
+    def guarded_lookup(host, *args, **kwargs):
+        name = host.decode() if isinstance(host, bytes) else host
+        local = name in (None, "", "localhost") or str(name).endswith(".localhost")
+        if not local:
+            try:
+                ipaddress.ip_address(name)
+            except ValueError:
+                raise RuntimeError(
+                    f"offline test looked up the name {name!r}; mark it live or inject the lookup"
+                ) from None
+        return real_lookup(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", guarded_lookup)

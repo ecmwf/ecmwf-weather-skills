@@ -104,4 +104,36 @@ def test_the_self_test_and_make_all_run_in_the_same_job():
 def test_these_workflows_use_no_pull_request_target_and_no_write_permission(name):
     text = read(name)
     assert "pull_request_target" not in text
-    assert not re.search(r"^\s*[\w-]+:\s*write\s*$", text, re.M)
+    # the one write the evals job asks for is the right to request an identity token (it writes
+    # nothing to the repository or to GitHub); see the tests below
+    text = (
+        re.sub(r"^[ \t]*id-token: write[ \t]*\n", "", text, flags=re.M)
+        if name == "evals.yml"
+        else text
+    )
+    assert not re.search(r"^[ \t]*[\w-]+:[ \t]*write[ \t]*$", text, re.M)
+
+
+# --- evals: the identity token ------------------------------------------------------------------
+
+
+def test_only_the_eval_job_may_request_an_identity_token():
+    holders = {
+        w.name: re.findall(r"^[ \t]*id-token:.*$", w.read_text(), re.M)
+        for w in sorted(WORKFLOWS.glob("*.yml"))
+    }
+    assert {n: h for n, h in holders.items() if h} == {"evals.yml": ["      id-token: write"]}
+    # and inside evals.yml it is a job permission, never a workflow-wide one
+    text = read("evals.yml")
+    top = text[: text.index("\njobs:")]
+    assert "id-token" not in top
+    assert "id-token: write" in job_block(text, "claude")
+
+
+def test_the_eval_job_asks_for_nothing_else_than_reading_the_repository_and_the_token():
+    block = job_block(read("evals.yml"), "claude")
+    perms = re.search(r"^    permissions:\n((?:      .*\n)+)", block, re.M)
+    assert perms and perms.group(1).splitlines() == [
+        "      contents: read",
+        "      id-token: write",
+    ]
