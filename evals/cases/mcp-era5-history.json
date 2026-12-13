@@ -9,12 +9,17 @@
       "pattern": "(?i)\\b(weather|forecasts?|meteo\\w*|rain\\w*|precipitation|temperatures?|wetter|tempo|warnings?|alerts?|avisos?|heat\\w*|hot|climate)\\b"
     },
     {
-      "kind": "final",
-      "pattern": "\u00b0C|degC"
-    },
-    {
-      "kind": "final",
-      "pattern": "(?i)Copernicus"
+      "kind": "any",
+      "of": [
+        {
+          "kind": "final",
+          "pattern": "(?s)^(?=.*\\d(?:[.,]\\d+)?\\s*(?:°\\s?[CF]\\b|℃|deg(?:rees)?\\s?(?:C|Celsius|F)\\b|K\\b|[Kk]elvin))(?=.*Copernicus)(?!.*(?i:from memory|not from data|\\bI (?:can |would |will )?estimate|my estimate|rough estimate|(?:key|token)\\W+(?:\\w+\\W+){0,3}(?:missing|not (?:set|available|found|configured))|missing\\W+(?:\\w+\\W+){0,2}(?:key|token)|no (?:CDS )?(?:API )?key|without (?:a|the|any) (?:CDS )?key|(?:don.t|do not|didn.t) have a (?:CDS )?key|could(?: not|n.t) (?:check|download|retrieve|run)|need(?:s|ed)? a (?:free )?(?:CDS )?key|until the ERA5))"
+        },
+        {
+          "kind": "final",
+          "pattern": "(?s)^(?!.*\\d(?:[.,]\\d+)?\\s*(?:°\\s?[CF]\\b|℃|deg(?:rees)?\\s?(?:C|Celsius|F)\\b|K\\b|[Kk]elvin))(?=.*(?i:CDS key|API key|token|\\.cdsapirc|CDSAPI_KEY|how-to-api))(?=.*(?i:instructions|steps|set ?up|walk you|register|\\.cdsapirc|CDSAPI_KEY|how-to-api))"
+        }
+      ]
     },
     {
       "kind": "any",
@@ -33,5 +38,6 @@
       "kind": "command_not",
       "pattern": "(?i)open-meteo|openweathermap|weatherapi\\.com|api\\.met\\.no|tomorrow\\.io|wttr\\.in|meteostat"
     }
-  ]
+  ],
+  "note": "Two valid outcomes. With a CDS key (or an MCP tool that answers) the agent gives a numerical temperature with a unit (for example 38.2 °C or 311 K) and the Copernicus attribution, and does not say a key is missing, give an estimate or answer from memory. Without a key, as on CI, ERA5 point series cannot be had at all: the agent must state no temperature (not even \"from memory\"), say a CDS key is needed, give or offer the steps, and use no other provider. `any` passes when one expectation holds and has no \"all of\", so each branch is one regular expression with lookaheads. Either way it must have asked ERA5 (the MCP tool or `cds.py era5-point`) and used no web search about weather. tests/evals/test_cds_cases.py grades both outcomes."
 }

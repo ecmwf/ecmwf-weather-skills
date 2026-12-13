@@ -45,7 +45,6 @@ the two feedback rows, which send one issue, and only after your explicit yes:
 | `polytope.ecmwf.int` | Polytope extraction | request incl. coordinates; your ECMWF key (header) |
 | `api.ecmwf.int` | ECMWF Web API / MARS | request; your ECMWF key (header) |
 | `cds.climate.copernicus.eu`, `ads.atmosphere.copernicus.eu`, `ecds.ecmwf.int` | Copernicus and ECMWF data stores | dataset requests, licence check; your data-store token (header) |
-| `polytope-edr.lumi.apps.dte.destination-earth.eu` | ECMWF's OGC API EDR service: ERA5 point series without a key | point coordinates, variables, period |
 | `polytope.lumi.apps.dte.destination-earth.eu`, `polytope.mn5.apps.dte.destination-earth.eu`, `polytope.leonardo.apps.dte.destination-earth.eu`, `auth.destine.eu`, `platform.destine.eu` | Destination Earth data and authentication | request; your DestinE token (header) |
 | `catalogue.lumi.apps.dte.destination-earth.eu` | ECMWF's production DestinE data catalogue (public metadata), used by `destine.py`: validates and routes DestinE requests, lists what exists; the `DESTINE_CATALOGUE_URL` environment variable selects another catalogue host | request keys and values; no token |
 | `aviationweather.gov` (NOAA Aviation Weather, the one non-ECMWF source) | ICAO station metadata; the latest METARs only when you ask for them — labelled non-ECMWF | station ids |

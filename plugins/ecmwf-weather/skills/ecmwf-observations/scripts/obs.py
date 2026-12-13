@@ -12,7 +12,7 @@
 #   "pdbufr>=0.15",
 #   "earthkit-utils>=1.0",
 #   "earthkit-geo>=1.1",
-#   "scipy>=1.16",
+#   "scipy>=1.16",  # also needed by earthkit-meteo thermo, which does not declare it
 #   "earthkit-meteo[scores]>=1.2",
 #   "thermofeel>=2.3",
 #   "findlibs>=0.1.4",

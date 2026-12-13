@@ -55,13 +55,12 @@ machine on the user's computer, with network access limited by the organisation'
 
 ## ECMWF MCP
 
-- [ ] **Re-test access terms** of the services behind the bundled MCP — its OGC API EDR
-      backend (still used directly by `cds.py era5-point`) and the DestinE data catalogue —
-      once their owners confirm the access terms: each route must follow the same requirements
-      as the official route for the same data (DestinE upgraded access for Digital Twin data;
-      an entitled account or service agreement for real-time data beyond Open Data). The
-      current MCP server has no forecast or ERA5 tools; if they return, decide whether scripts
-      may use them beyond quick answers in chat.
+- [ ] **Re-test access terms** of the services behind the bundled MCP — the DestinE data
+      catalogue — once its owners confirm the access terms: each route must follow the same
+      requirements as the official route for the same data (DestinE upgraded access for Digital
+      Twin data; an entitled account or service agreement for real-time data beyond Open
+      Data). The current MCP server has no forecast or ERA5 tools; if they return, decide
+      whether scripts may use them beyond quick answers in chat.
 - [ ] **Feedback for the MCP developers** — open issues or pull requests once the repository is
       available. The forecast and ERA5 items apply if those services return (the current server
       has none):
@@ -99,9 +98,9 @@ machine on the user's computer, with network access limited by the organisation'
     charts service (images, not amounts), and for "how hot was August 2003 in Paris" says the
     institute's services don't cover it — ECMWF does, through ERA5 on the Climate Data Store.
   - The router's `catalogue` backend is the DestinE catalogue test deployment, while
-    `destine.py` uses production: the test one lacks IFS-NEMO and the generation 2
-    storylines, and its Extremes DT stops months behind. Chat answers and the script differ
-    until the router is repointed.
+    `destine.py` uses production. Both run the same build and list the same Climate DT axes
+    and Extremes DT dates (checked 2026-12-13), so chat answers and the script agree for now;
+    ask whether the router will follow production when the two diverge.
   - With a working router that has no forecast tool, Claude Haiku answered ordinary forecast
     questions from national weather websites (it used the skills when the router was down):
     the instructions' "name the authority for an official forecast" reads as "send forecast
@@ -115,22 +114,26 @@ machine on the user's computer, with network access limited by the organisation'
     selected branch (e.g. `date` under `clmn`) are ignored.
   - MARS ranges (`a/to/b`) matched only the two endpoints; checked on 2026-10-25, a `date`
     range now returns every listed day in between (other axes not re-checked).
-  - The `date` filter changed: plain dates and `,`/`/` lists (`date=20261024`,
-    `date=20261023/20261024`) now match nothing in `/api/v2/axes/` and in the `mars-requests`
-    and `locations` bodies, while `to` ranges (`20261024/to/20261024`) match. The openapi text
-    still documents values "joined with `,` or `/`". Is this intended? `destine.py` sends
-    ranges and falls back to plain dates.
+  - The `date` filter has changed twice without notice: plain dates and `/` lists matched
+    nothing while `to` ranges matched, and since the AI-catalogue routes both match (checked
+    2026-12-13; a `,` list still matches nothing in STAC). `destine.py` sends ranges and falls
+    back to plain dates. Say which forms are supported.
   - Hours are stored with mixed types (`0000`–`0900` as text, `1000`–`2300` as numbers), so
     one selection matches only one group.
-  - The AI-catalogue endpoints hide the storyline experiments and realizations 2–5.
-  - `destine.py` uses the production catalogue (`catalogue.lumi…`), which lists IFS-NEMO,
-    the generation 2 storylines and the current Extremes DT; the MCP's `catalogue_*` tools
-    still sit on the test deployment (`catalogue-test.lumi…`). Ask the MCP developers to
-    repoint the router (then update `BACKENDS` in `ecmwf_mcp.py` and the MCP row of the
-    README hosts table). Document which hosts are meant for tools. The MN5 catalogue
-    (`catalogue.mn5…`) has no `/ai-catalogue/config`, `/catalogue/locations` or
-    `/catalogue/mars-requests`; the production AI configuration does not list
-    `on-demand-extremes-dt`, which `/api/v2` and STAC list.
+  - The AI-catalogue routes hide generation 1, the storyline experiments and realizations
+    2–5; Leonardo is no longer a data location; `on-demand-extremes-dt` answers 404 "Unknown
+    dataset".
+  - The API changed without an announcement or a version: `/api/v2/axes/`,
+    `/catalogue/locations` and `/catalogue/mars-requests` were replaced by
+    `/ai-catalogue/dataset/<id>/stac` and `/ai-catalogue/dataset/<id>/mars-requests` (the
+    running build dates from 2026-11-11). Is that the supported public API for tools, and
+    will changes be versioned or announced? The MN5 catalogue (`catalogue.mn5…`) still has the
+    older layout and MN5 data only: will it follow?
+  - `destine.py` uses the production catalogue (`catalogue.lumi…`); the MCP's `catalogue_*`
+    tools sit on the test deployment (`catalogue-test.lumi…`). Ask the MCP developers
+    whether the router will follow production (then update `BACKENDS` in `ecmwf_mcp.py` and
+    the MCP row of the README hosts table). Document which hosts are meant for tools.
+  - Extremes DT stops at 20261201 on 2026-12-13: lag or data gap?
 
 ## Data sources
 
@@ -163,9 +166,9 @@ release carries the fix, remove the workaround and mark the report fixed there. 
 test (`tests/tooling/test_upstream_drafts.py`) fails when a filed report stops reproducing:
 that is the signal to do the item.
 
-- [ ] earthkit-plots#260 (`spaghetti` rejects xarray; fixed upstream, not released) — drop the
-      "pass a FieldList" advice in `pitfalls.md`
-- [ ] earthkit-plots#261 (`quickplot` docstring names `ekp.plot`) — drop the `pitfalls.md` entry
+- [ ] earthkit-plots#260 (`spaghetti` rejects xarray; the issue is closed upstream but the
+      reproducer still fails on 1.1.0) — drop the "pass a FieldList" advice in `pitfalls.md`
+      once a release really accepts xarray
 - [ ] earthkit-plots#262 (`TimeSeries.quantiles` fails on xarray) — drop the `fill_between` /
       `envelope` advice in `pitfalls.md`
 - [ ] earthkit-transforms#133 (`spatial.reduce` NaN on 0–360 grids) — drop the longitude shift
@@ -175,8 +178,9 @@ that is the signal to do the item.
 - [ ] earthkit-utils#88 (`convert_units` on a FieldList does nothing) — drop the xarray and
       `units=` advice in `pitfalls.md`, `references/recipes.md` and the earthkit `SKILL.md`
       "Known issues" example
-- [ ] earthkit-meteo#214 (xarray results keep the input's name) — drop the rename step in
-      `references/recipes.md` and `pitfalls.md`
+- [ ] earthkit-meteo#257 (every `thermo` function needs scipy on 1.4.0) — drop the `scipy>=1.16`
+      declaration from the humidity recipe in `references/recipes.md`, the `pitfalls.md` bullet and
+      the earthkit `SKILL.md` install row once a release imports scipy lazily
 
 ## Later
 

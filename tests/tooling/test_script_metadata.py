@@ -19,12 +19,16 @@ SCIPY_PULLERS = ("earthkit-geo", "earthkit-transforms")
 SCIPY_PIN = "scipy>=1.16"
 
 
-def _metadata(path):
-    m = BLOCK.search(path.read_text())
+def _parse_block(text):
+    m = BLOCK.search(text)
     if not m:
         return None
     toml = "\n".join(line[2:] if line.startswith("# ") else "" for line in m["body"].splitlines())
     return tomllib.loads(toml)
+
+
+def _metadata(path):
+    return _parse_block(path.read_text())
 
 
 def _pyproject():
@@ -57,6 +61,39 @@ def test_scipy_is_pinned_where_earthkit_pulls_it_in(path):
 
 def test_earthkit_group_mirrors_the_scipy_pin():
     assert SCIPY_PIN in _pyproject()["dependency-groups"]["earthkit"]
+
+
+# earthkit-meteo's `thermo` functions import SciPy (the CAPE/CIN code) on every call but the
+# package does not declare it, so each script and recipe that calls `thermo` declares it.
+USES_THERMO = re.compile(
+    r"(?m)^\s*(?:from earthkit\.meteo import [^\n]*\bthermo\b|from earthkit\.meteo\.thermo\b"
+    r"|import earthkit\.meteo\.thermo\b)"
+)
+RECIPE_BLOCKS = re.compile(r"```python\n(# /// script\n.*?)```", re.S)
+REFERENCES = sorted(SKILLS.glob("*/references/*.md"))
+
+
+def _thermo_users():
+    users = [
+        pytest.param(p.read_text(), id=p.name) for p in SCRIPTS if USES_THERMO.search(p.read_text())
+    ]
+    for ref in REFERENCES:
+        for n, code in enumerate(RECIPE_BLOCKS.findall(ref.read_text()), 1):
+            if USES_THERMO.search(code):
+                users.append(pytest.param(code, id=f"{ref.parent.parent.name}/{ref.name}#{n}"))
+    return users
+
+
+def test_thermo_users_are_found():
+    ids = {p.id for p in _thermo_users()}
+    assert "obs.py" in ids
+    assert any(i.startswith("ecmwf-earthkit/recipes.md") for i in ids)
+
+
+@pytest.mark.parametrize("source", _thermo_users())
+def test_scipy_is_pinned_where_earthkit_meteo_thermo_is_called(source):
+    deps = (_parse_block(source) or {}).get("dependencies", [])
+    assert SCIPY_PIN in deps, f"calls earthkit.meteo.thermo; add {SCIPY_PIN!r}: {deps}"
 
 
 def test_ruff_target_stays_below_the_floor():

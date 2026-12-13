@@ -1,5 +1,5 @@
 # /// script
-# dependencies = ["earthkit-meteo==1.2.0", "numpy", "xarray"]
+# dependencies = ["earthkit-meteo==1.2.0", "numpy", "xarray", "scipy"]
 # ///
 """xarray outputs keep the first input's name and attributes (relative humidity named '2t')."""
 

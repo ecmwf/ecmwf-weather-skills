@@ -3,6 +3,7 @@
 """The ECMWF endpoints the skills depend on must still exist (run before every release)."""
 
 import json
+import urllib.parse
 
 import check_endpoints as ce
 import pytest
@@ -143,10 +144,19 @@ def test_destine_catalogue_probe_is_the_one_the_skill_uses():
     from conftest import load_script
 
     destine = load_script("ecmwf-destine", "destine")
-    assert ce.PROBES["destine-catalogue"] == f"{destine.CATALOGUE_URL}/health"
-    assert ce.PROBES["destine-catalogue"] == (
-        "https://catalogue.lumi.apps.dte.destination-earth.eu/health"
-    )
+    # A small STAC read: the kind of route destine.py asks, not /health, which kept answering
+    # after the routes destine.py used were removed.
+    probe = ce.PROBES["destine-catalogue"]
+    assert probe.startswith(f"{destine.CATALOGUE_URL}/ai-catalogue/dataset/climate-dt/stac?")
+    assert "/health" not in probe
+    query = urllib.parse.parse_qs(probe.partition("?")[2])
+    assert query["stream"] == ["clmn"] and query["param"] == ["228004"]
+
+
+def test_a_removed_catalogue_data_route_fails_the_check():
+    # The catalogue answers 404 {"detail":"Not Found"} for a route it dropped.
+    probs = ce.check(fetch=fetcher({"/ai-catalogue/dataset/": (404, '{"detail":"Not Found"}')}))
+    assert any("destine-catalogue" in p and "404" in p for p in probs), probs
 
 
 def test_mcp_catalogue_backend_is_probed_on_its_own_host():
@@ -155,7 +165,10 @@ def test_mcp_catalogue_backend_is_probed_on_its_own_host():
     assert ce.MCP_PROBES["mcp-catalogue"] == ce.mcp.BACKENDS["catalogue"]
     assert ce.MCP_PROBES["mcp-catalogue"].endswith("/mcp")
     assert ce.MCP_PROBES["mcp-catalogue"] not in ce.PROBES.values()
-    assert ce.PROBES["destine-catalogue"].split("/health")[0] not in ce.mcp.BACKENDS["catalogue"]
+    assert (
+        ce.PROBES["destine-catalogue"].split("/ai-catalogue")[0]
+        not in (ce.mcp.BACKENDS["catalogue"])
+    )
 
 
 # --- optional services probed with their own request: the MCP backends, NOAA and JIRA -----------

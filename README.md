@@ -46,10 +46,10 @@ AI coding agents, with every skill tested by fresh agents (see [Testing](#build-
 - **Maps** — ecCharts WMS layers (pressure, geopotential, temperature and wind aloft, ensemble
   mean/spread, tropical cyclones, CAMS air quality), official OpenCharts charts, and a
   ready-made Leaflet web map with time slider and click-for-meteogram.
-- **History and climate** — ERA5 hourly point series in seconds without a key (`cds.py
-  era5-point`: ECMWF's EDR service, falling back to the CDS); ERA5 / ERA5-Land areas, NetCDF and
-  CAMS requests validated and costed against the Copernicus Data Stores *before* you have a key;
-  downloads once you do.
+- **History and climate** — ERA5 hourly point series from the Climate Data Store (`cds.py
+  era5-point`, about a minute with a free key); ERA5 / ERA5-Land areas, NetCDF and CAMS requests
+  validated and costed against the Copernicus Data Stores *before* you have a key; downloads
+  once you do.
 - **MARS archive** — request lint, size estimate, tape-friendly monthly splitting, server cost.
 - **earthkit first** — agents are steered to ECMWF's earthkit components (data, plots,
   transforms, meteo, geo, hydro, utils, time) instead of hand-written numpy, matplotlib or
@@ -184,7 +184,7 @@ uv run  ecmwf-open-data/scripts/odpoint.py --lat 38.72 --lon -9.14 --steps 0-48
 uv run  ecmwf-earthkit/scripts/ekplot.py meteogram point.json -o meteogram.png
 python3 ecmwf-opencharts-wms/scripts/wms.py layers --public            # keyless map layers
 python3 ecmwf-cds-ads/scripts/cds.py era5-point --lat 38.72 --lon -9.14 \
-        --start 1991-01-01 --end 2020-12-31 --dry-run            # plan + cost; no key to download
+        --start 1991-01-01 --end 2020-12-31 --dry-run            # validated + costed; a key is needed to download
 ```
 
 ## How the skills are tested
@@ -211,8 +211,7 @@ python3 ecmwf-cds-ads/scripts/cds.py era5-point --lat 38.72 --lon -9.14 \
 | Service | Environment | File |
 |---|---|---|
 | Open Data, public WMS, OpenCharts | — | — |
-| ERA5 hourly point series (`cds.py era5-point`) | — | — |
-| CDS (ERA5 areas, NetCDF, recent days, wave parameters) | `CDSAPI_URL`, `CDSAPI_KEY` | `~/.cdsapirc` |
+| CDS (ERA5 point series, ERA5 areas, NetCDF, recent days, wave parameters) | `CDSAPI_URL`, `CDSAPI_KEY` | `~/.cdsapirc` |
 | ADS (CAMS) | — | `~/.adsapirc` (earthkit; ADS's own docs use `~/.cdsapirc`) |
 | MARS (ECMWF Web API) | `ECMWF_API_URL`, `ECMWF_API_KEY`, `ECMWF_API_EMAIL` | `~/.ecmwfapirc` |
 | Polytope | `POLYTOPE_USER_KEY`, `POLYTOPE_USER_EMAIL` | `~/.polytopeapirc` (falls back to `~/.ecmwfapirc`) |

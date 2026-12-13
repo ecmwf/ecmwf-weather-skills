@@ -1,7 +1,7 @@
 ---
 name: ecmwf-cds-ads
-description: Answers questions about past weather at a place — how hot, cold, wet or windy it was on a day, month or year since 1940 — from ERA5 in seconds; load it before answering from memory or searching the web (the bundled ECMWF MCP server has no ERA5). Finds, validates and downloads data from the Copernicus Climate Data Store (CDS) and Atmosphere Data Store (ADS), operated by ECMWF — ERA5 and ERA5-Land reanalysis (hourly point series, climate normals), the CARRA (Arctic, 2.5 km) and CERRA / CERRA-Land (Europe, 5.5 km) regional reanalyses, seasonal forecasts, and CAMS air-quality and atmospheric-composition forecasts and reanalyses. Use when a task mentions ERA5, CARRA, CERRA, regional or Arctic reanalysis, reanalysis, past weather, climate normals or trends, Copernicus, C3S, CAMS, CDS or ADS dataset ids or requests, cdsapi, ~/.cdsapirc, request size or queue limits, licence acceptance errors, or citing Copernicus data. Validates and costs requests without an account and explains how to get a key.
-compatibility: scripts/cds.py runs on plain Python 3 for check, search, describe, validate and era5-point (ERA5 point series from ECMWF's EDR service, no key). Data-store downloads, including the era5-point CDS fallback, use uv (PEP 723 inline dependency earthkit-data[cds]) and a CDS/ADS key. Network access to cds.climate.copernicus.eu / ads.atmosphere.copernicus.eu / polytope-edr.lumi.apps.dte.destination-earth.eu.
+description: Answers questions about past weather at a place — how hot, cold, wet or windy it was on a day, month or year since 1940 — from ERA5 (needs a free CDS key); load it before answering from memory or searching the web (the bundled ECMWF MCP server has no ERA5). Finds, validates and downloads data from the Copernicus Climate Data Store (CDS) and Atmosphere Data Store (ADS), operated by ECMWF — ERA5 and ERA5-Land reanalysis (hourly point series, climate normals), the CARRA (Arctic, 2.5 km) and CERRA / CERRA-Land (Europe, 5.5 km) regional reanalyses, seasonal forecasts, and CAMS air-quality and atmospheric-composition forecasts and reanalyses. Use when a task mentions ERA5, CARRA, CERRA, regional or Arctic reanalysis, reanalysis, past weather, climate normals or trends, Copernicus, C3S, CAMS, CDS or ADS dataset ids or requests, cdsapi, ~/.cdsapirc, request size or queue limits, licence acceptance errors, or citing Copernicus data. Validates and costs requests without an account and explains how to get a key.
+compatibility: scripts/cds.py runs on plain Python 3 for check, search, describe, validate and era5-point --dry-run (the CDS request, validated and costed, no key). Data-store downloads, including era5-point, use uv (PEP 723 inline dependency earthkit-data[cds]) and a CDS/ADS key. Network access to cds.climate.copernicus.eu / ads.atmosphere.copernicus.eu.
 license: Apache-2.0
 metadata:
   author: ECMWF
@@ -70,29 +70,29 @@ files there, never inside the skill directory. Paths are relative to this skill.
 ## ERA5 at a point
 
 ```bash
+uv run scripts/cds.py era5-point --lat 38.72 --lon -9.14 --start 1991-01-01 --end 2020-12-31 \
+    --variable 2m_temperature,total_precipitation -o lisbon.csv       # CDS key, queues
 python3 scripts/cds.py era5-point --lat 38.72 --lon -9.14 --start 1991-01-01 --end 2020-12-31 \
-    --variable 2m_temperature,total_precipitation -o lisbon.csv       # seconds, no key
-python3 scripts/cds.py era5-point --lat 38.72 --lon -9.14 --start 1991-01-01 --end 2020-12-31 \
-    --variable 2m_temperature --dry-run          # plan: EDR URLs + the CDS request, costed
+    --variable 2m_temperature --dry-run          # the CDS request, validated and costed; no key
 ```
 
-Hourly ERA5 at the nearest 0.25° gridpoint, 1940 onwards, as CSV: `valid_time`, one column per
-variable by ERA5 short name (`t2m`, `tp`, … in ERA5 units: K, m, Pa), `latitude`, `longitude`.
-The default `--route auto` reads it from ECMWF's OGC API EDR service — seconds, no key, no
-queue. It switches to the CDS dataset `reanalysis-era5-single-levels-timeseries` (queued, about a
-minute, CDS key) by itself when a variable is not on the EDR (wave parameters), for
-`--format netcdf`, for the most recent days (the EDR trails the CDS by a few days), or when the
-EDR fails or refuses (its access terms are under review) — and says why. Both routes write the
-same CSV. Exit 3 means the CDS fallback needs earthkit: re-run the command with `uv run`. The
-output names the route and the gridpoint; end the answer with its attribution and DOI (EDR
-route: ERA5 single levels, 10.24381/cds.adbb2d47). Climate normals = 1991–2020 monthly means of
-that series (recipe in `references/datasets.md`).
+Hourly ERA5 at the nearest 0.25° gridpoint, 1940 to about 5 days ago, as CSV (or
+`--format netcdf`): `valid_time`, one column per variable by ERA5 short name (`t2m`, `tp`, … in
+ERA5 units: K, m, Pa), `latitude`, `longitude`. It always comes from the CDS dataset
+`reanalysis-era5-single-levels-timeseries`, so it needs a CDS key and the ERA5 licence accepted
+once, and the request queues on the server (about a minute when the queue is free, longer when
+it is busy). Without a key the script prints a BLOCKED report with the steps to get one: say what
+a key unlocks, offer the steps, and meanwhile give the `--dry-run` request; don't answer from
+another provider, and don't state values you did not retrieve (none from memory either). Exit 3 means earthkit is missing: re-run the command with `uv run`. The output
+names the gridpoint; end the answer with its attribution and DOI (ERA5 hourly time series,
+10.24381/1cf1ad76). Climate normals = 1991–2020 monthly means of that series (recipe in
+`references/datasets.md`).
 
 ## ECMWF MCP
 
 The plugin bundles ECMWF's MCP server (https://mcp.ecmwf.int). It offers ECMWF charts and the
 Destination Earth data catalogue — no ERA5 or other Copernicus data: answer past-weather
-questions with `cds.py era5-point` (seconds, no key) and the workflow above, also when the MCP
+questions with `cds.py era5-point` (needs a CDS key) and the workflow above, also when the MCP
 is connected. `python3 scripts/ecmwf_mcp.py tools` lists what the MCP offers now.
 
 ## Regional reanalyses — CARRA and CERRA
@@ -165,7 +165,6 @@ reports an outage or maintenance, or that the problem is likely local (network, 
 | **dataset licence not accepted** (HTTP 403) | `validate`/`retrieve` print the exact steps: log in, open `…/datasets/<id>?tab=download#manage-licences`, "Terms of use" at the bottom, Accept — then confirm in `profile?tab=licences` |
 | key rejected (401) | re-copy the token from `…/how-to-api` |
 | key file malformed (no `key:` line, not UTF-8) | rewrite it as the two `url:`/`key:` lines the report shows |
-| EDR refused or unreachable (`era5-point --route edr`) | BLOCKED report; the default `--route auto` falls back to the CDS by itself |
 
 Check licences before every download; if one is missing, stop and give the steps — only the
 user can accept terms.

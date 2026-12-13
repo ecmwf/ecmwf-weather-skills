@@ -183,12 +183,33 @@ TC_ATTRIBUTION = (
 )
 
 
-def test_attribution_is_the_upgraded_access_wording():
+# Digital Twin data is fetched through the platform, so both parts of the wording apply.
+FILLED_ATTRIBUTION = (
+    "This service/application/tool/data is created based on data of the European Union "
+    "and using Destination Earth Platform."
+)
+
+
+@pytest.mark.parametrize("dataset", ["climate-dt", "extremes-dt"])
+def test_attribution_text_is_the_filled_sentence_with_both_parts(dataset):
+    a = dt.attribution(dataset)
+    assert a["text"] == FILLED_ATTRIBUTION
+    assert "[" not in a["text"] and "and/or" not in a["text"]
+    assert "European Commission" not in a["text"]
+
+
+def test_attribution_keeps_the_terms_template_apart():
     a = dt.attribution("climate-dt")
-    assert a["text"] == TC_ATTRIBUTION and "European Commission" not in a["text"]
+    assert a["template"] == TC_ATTRIBUTION
+
+
+def test_attribution_notes_and_citation():
+    a = dt.attribution("climate-dt")
     for term in ("official use", "written consent", "reverse engineered", "third part"):
         assert term in a["note"], term
     assert "modified by" in a["how"] and "aggregation" in a["how"]
+    assert "before the final full stop" in a["how"]
+    assert "[" not in a["how"]
     assert "10.21957/79c6af3105" in a["citation"]
     assert dt.attribution("extremes-dt")["citation"] == ""
 
@@ -221,7 +242,15 @@ def test_cli_request_text_offline_keeps_the_attribution(tmp_path):
     out = cli("request", "extremes-dt", home=tmp_path)
     assert out.returncode == 0, out.stderr
     assert "NOT validated" in out.stderr and '"date": "-1"' in out.stdout
-    assert "based on data of the European Union" in out.stdout
+    assert FILLED_ATTRIBUTION in out.stdout
+    assert "[based on data" not in out.stdout.split("terms template", 1)[0]
+
+
+def test_cli_request_json_carries_the_filled_sentence_and_the_template(tmp_path):
+    out = cli("request", "extremes-dt", "--json", home=tmp_path)
+    assert out.returncode == 0, out.stderr
+    a = json.loads(out.stdout)["attribution"]
+    assert a["text"] == FILLED_ATTRIBUTION and a["template"] == TC_ATTRIBUTION
 
 
 def test_cli_request_template_errors_are_reported(tmp_path):

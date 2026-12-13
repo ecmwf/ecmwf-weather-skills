@@ -5,8 +5,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # earthkit 1.x pitfalls and known issues
 
-Checked against earthkit-data 1.3.0, earthkit-plots 1.0.4, earthkit-meteo 1.2.1,
-earthkit-geo 1.2.0, earthkit-transforms 1.0.0, earthkit-utils 1.0.3: the recipes run and the
+Checked against earthkit-data 1.4.0, earthkit-plots 1.1.0, earthkit-meteo 1.4.0,
+earthkit-geo 1.2.0, earthkit-transforms 1.0.0, earthkit-utils 1.1.0: the recipes run and the
 open upstream reports still reproduce on these releases. Each bug below links its report: say
 it is already reported and offer to add a comment with the user's case, not a new report.
 
@@ -37,9 +37,6 @@ it is already reported and offer to add a comment with the user's case, not a ne
 
 - Figure size is `figsize=`: `ekp.Figure(rows=1, columns=2, figsize=(12, 4.5))`; `size=` is
   deprecated.
-- `ekp.plot` does not exist (the `quickplot` docstring says it does,
-  [earthkit-plots#261](https://github.com/ecmwf/earthkit-plots/issues/261)); use `ekp.geo.plot`
-  or `ekp.quickplot`.
 - `style="auto"` is the default for `ekp.geo.plot`/`quickplot`, **not** for `Map.contourf` —
   pass it, or you get a generic palette.
 - Derived fields keep the source metadata: never `style="auto"` or `units="celsius"` on a spread
@@ -52,8 +49,8 @@ it is already reported and offer to add a comment with the user's case, not a ne
   quantiles with earthkit-transforms and use `fill_between` / `envelope`.
 - `spaghetti` accepts FieldLists only, not xarray
   ([earthkit-plots#260](https://github.com/ecmwf/earthkit-plots/issues/260)): pass a FieldList.
-  Fixed upstream, but not in a release yet (1.0.4 is the latest checked) — keep the workaround
-  until a release carries the fix.
+  The report is closed upstream, but `geo.spaghetti` still raises on an ensemble DataArray in
+  earthkit-plots 1.1.0 — keep the workaround.
 
 ## Statistics and transforms
 
@@ -73,12 +70,14 @@ it is already reported and offer to add a comment with the user's case, not a ne
 
 ## Meteorology
 
-- xarray results keep the input's name and attributes (relative humidity named `2t`,
-  [earthkit-meteo#214](https://github.com/ecmwf/earthkit-meteo/issues/214)); rename the result
-  and reset its attributes.
 - Plain Python floats are rejected; wrap in `np.array`. Dates are `datetime`, not
   `np.datetime64`.
 - Scores need `earthkit-meteo[scores]`.
+- **Declare `scipy>=1.16`** whenever you call `earthkit.meteo.thermo`: since earthkit-meteo 1.4.0
+  every `thermo` function imports SciPy, which the package does not declare
+  (`ModuleNotFoundError: No module named 'scipy'`;
+  [earthkit-meteo#257](https://github.com/ecmwf/earthkit-meteo/issues/257)). `wind` and `solar`
+  do not need it.
 - EFI/SOT on xarray need `clim_dim=` and `ens_dim=`.
 
 ## Thermal comfort (thermofeel)

@@ -259,7 +259,10 @@ NUTS regions: `gisco.nuts_regions(level=1, resolution="60M")`.
 
 ```python
 # /// script
-# dependencies = ["earthkit-data>=1.2", "earthkit-meteo>=1.2.1", "numpy", "findlibs>=0.1.4"]
+# dependencies = [
+#   "earthkit-data>=1.2", "earthkit-meteo>=1.2.1", "numpy", "findlibs>=0.1.4",
+#   "scipy>=1.16",  # every earthkit-meteo `thermo` call imports it; 1.4 does not declare it
+# ]
 # ///
 from datetime import datetime
 
@@ -280,8 +283,7 @@ print(thermo.potential_temperature(t, np.array([[85000.0]])))
 print(solar.cos_solar_zenith_angle(datetime(2026, 6, 21, 12), np.array(38.7), np.array(-9.1)))
 ```
 
-Wrap scalars in `np.array` (plain floats are rejected); dates are `datetime`, not `np.datetime64`. Scores need the `earthkit-meteo[scores]` extra. xarray results keep the input's name
-and attributes — rename them before plotting or writing. Thermal-comfort indices (UTCI, heat
+Wrap scalars in `np.array` (plain floats are rejected); dates are `datetime`, not `np.datetime64`. Scores need the `earthkit-meteo[scores]` extra. Thermal-comfort indices (UTCI, heat
 index, wind chill) are in `thermofeel`, not earthkit-meteo — see "Thermal comfort" below.
 
 ## Extremes and scores — earthkit-meteo

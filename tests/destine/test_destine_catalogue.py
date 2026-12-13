@@ -6,6 +6,7 @@ lists what exists. Offline tests use recorded answers and a small model of the c
 `-m live` asks the real catalogue (metadata only — never DestinE data)."""
 
 import json
+import re
 import urllib.parse
 
 import pytest
@@ -93,15 +94,23 @@ def _key(v):
     return int(v) if str(v).isdigit() else str(v)
 
 
+DATASET_IDS = ("climate-dt", "extremes-dt")
+DATA_ROUTE = re.compile(r"/ai-catalogue/dataset/(?P<dataset>[^/?]+)/(?P<route>stac|mars-requests)$")
+
+
 class FakeOmnicat:
-    """The four read-only endpoints destine.py calls, answering in the live formats.
+    """The three read-only endpoints destine.py calls, answering in the live formats: the
+    configuration, a dataset's STAC collection (its `summaries` list every axis's values under
+    the selection in the query) and a dataset's `mars-requests` (the minimal requests, in all and
+    per location, for the selection in the body).
 
-    The live catalogue has matched the `date` axis in two ways: `dates="plain"` matches plain
-    values and lists (`20261010`, `A/B`) and nothing written with `to`; `dates="ranges"` matches
-    only `to` ranges (`A/to/B`, `D/to/D`) and nothing else. Other axes match plain values."""
+    The live catalogue has matched the `date` axis in different ways. `dates="both"` (today)
+    matches plain values and lists (`20261010`, `A/B`) and `to` ranges (`A/to/B`, `D/to/D`);
+    `dates="plain"` matches plain values only and `dates="ranges"` matches only `to` ranges, as
+    earlier deployments did. Other axes match plain values."""
 
-    def __init__(self, cubes=CUBES, urls=None, dates="ranges"):
-        assert dates in ("plain", "ranges")
+    def __init__(self, cubes=CUBES, urls=None, dates="both"):
+        assert dates in ("both", "plain", "ranges")
         self.cubes = cubes
         self.urls = urls or {"lumi": LUMI_URL, "mn5": MN5_URL}
         self.dates = dates
@@ -124,15 +133,24 @@ class FakeOmnicat:
         path, _, query = url.partition("?")
         if path.endswith("/ai-catalogue/config"):
             return CONFIG
-        if path.endswith("/api/v2/axes/"):
+        route = DATA_ROUTE.search(path)
+        if not route:
+            raise AssertionError(f"destine.py called an endpoint it must not use: {url}")
+        dataset = route["dataset"]
+        if dataset not in DATASET_IDS:  # as live: a null body on STAC, a detail on mars-requests
+            if route["route"] == "stac":
+                raise dt.CatalogueUnavailable(f"HTTP 404 from {path}", 404, "null")
+            raise dt.CatalogueUnavailable(f"HTTP 404 from {path}", 404, "Unknown dataset")
+        cubes = [(loc, c) for loc, c in self.cubes if c["dataset"] == [dataset]]
+        if route["route"] == "stac":
+            assert body is None, "STAC is a GET"
             sel = {k: v[0].split("/") for k, v in urllib.parse.parse_qs(query).items()}
-            return self.axes(sel)
-        if path.endswith("/catalogue/locations"):
-            return {"selection": self._echo(body), "locations": self.locations(body)}
-        if path.endswith("/catalogue/mars-requests"):
-            reqs = [r for loc in self.locations(body) for r in loc["requests"]]
-            return {"selection": self._echo(body), "count": len(reqs), "requests": reqs}
-        raise AssertionError(f"destine.py called an endpoint it must not use: {url}")
+            return {"type": "Collection", "id": dataset, "summaries": self.axes(sel, cubes)}
+        locations = self.locations(body, cubes)
+        requests = []
+        for loc in locations:
+            requests += [r for r in loc["requests"] if r not in requests]
+        return {"selection": self._echo(body), "requests": requests, "locations": locations}
 
     @staticmethod
     def _echo(body):
@@ -143,9 +161,9 @@ class FakeOmnicat:
 
     def _matched_dates(self, have, wanted):
         tokens = "/".join(wanted).split("/")
-        if "to" not in tokens:
-            return [] if self.dates == "ranges" else [h for h in have if h in tokens]
-        if self.dates == "plain":
+        if ("to" in tokens and self.dates == "plain") or (
+            "to" not in tokens and self.dates == "ranges"
+        ):
             return []
         out, i = [], 0
         while i < len(tokens):
@@ -169,9 +187,9 @@ class FakeOmnicat:
         hk = {_key(h): h for h in have}
         return [hk[_key(w)] for w in wanted if _key(w) in hk]
 
-    def _match(self, sel):
+    def _match(self, sel, cubes):
         out = []
-        for loc, cube in self.cubes:
+        for loc, cube in cubes:
             m = {}
             for k, wanted in sel.items():
                 if k not in cube:
@@ -183,25 +201,25 @@ class FakeOmnicat:
                 out.append((loc, cube, m))
         return out
 
-    def axes(self, sel):
+    def axes(self, sel, cubes):
         union = {}
-        for _, cube, m in self._match(sel):
+        for _, cube, m in self._match(sel, cubes):
             for k, values in cube.items():
                 union.setdefault(k, set()).update(m.get(k, values))
         out = {}
         for k, values in sorted(union.items()):
-            if k in MIXED:
-                ints = sorted(int(v) for v in values if v >= "1000")
-                strings = sorted(v for v in values if v < "1000")
-                out[k] = json.dumps({"ints": ints, "strings": strings}, separators=(",", ":"))
+            if k in MIXED:  # one list: hours 0000-0900 as strings, then 1000-2300 as integers
+                out[k] = sorted(v for v in values if v < "1000") + sorted(
+                    int(v) for v in values if v >= "1000"
+                )
             else:
                 out[k] = sorted((_key(v) if k in INTS else v) for v in values)
         return out
 
-    def locations(self, body):
+    def locations(self, body, cubes):
         sel = {k: (v if isinstance(v, list) else str(v).split("/")) for k, v in body.items()}
         by_loc = {}
-        for loc, _, m in self._match(sel):
+        for loc, _, m in self._match(sel, cubes):
             req = {k: "/".join(m[k]) for k in sorted(m)}
             by_loc.setdefault(loc, []).append(req)
         return [{"name": n, "url": self.urls.get(n), "requests": r} for n, r in by_loc.items()]
@@ -246,7 +264,7 @@ MONTHLY_JULY_2040 = (
 def test_default_catalogue_is_the_production_deployment():
     assert dt.CATALOGUE_URL == "https://catalogue.lumi.apps.dte.destination-earth.eu"
     assert dt.catalogue_url({}) == "https://catalogue.lumi.apps.dte.destination-earth.eu"
-    assert dt.Catalogue().base == dt.CATALOGUE_URL
+    assert dt.Catalogue("climate-dt").base == dt.CATALOGUE_URL
 
 
 def test_catalogue_address_can_be_overridden():
@@ -256,57 +274,104 @@ def test_catalogue_address_can_be_overridden():
     assert dt.catalogue_url(env) == "https://omnicat.example.test/x"
 
 
-def test_recorded_locations_answer_is_parsed():
+def test_recorded_mars_requests_answer_is_parsed():
     sent = []
 
     def fetch(url, body=None):
         sent.append((url, body))
-        return recorded("destine-catalogue-locations-july2040.json")
+        return recorded("destine-catalogue-mars-requests-july2040.json")
 
-    locs = dt.Catalogue("https://c.test", fetch=fetch).locations({"param": ["228004"]})
-    assert sent == [("https://c.test/catalogue/locations", {"param": ["228004"]})]
+    cat = dt.Catalogue("climate-dt", "https://c.test", fetch=fetch)
+    locs = cat.locations({"param": ["228004"]})
+    assert sent == [
+        ("https://c.test/ai-catalogue/dataset/climate-dt/mars-requests", {"param": ["228004"]})
+    ]
     assert locs[0]["name"] == "lumi" and locs[0]["url"] == LUMI_URL
     assert locs[0]["requests"][0]["stream"] == "clmn"
 
 
-def test_recorded_empty_answer_means_no_data():
-    cat = dt.Catalogue(
-        "https://c.test", fetch=lambda u, b=None: recorded("destine-catalogue-locations-empty.json")
-    )
-    assert cat.locations({"param": ["167"]}) == []
-
-
-def test_recorded_mars_requests_answer_counts_matches():
-    cat = dt.Catalogue(
-        "https://c.test",
-        fetch=lambda u, b=None: recorded("destine-catalogue-mars-requests-prefix.json"),
-    )
-    assert cat.count({"activity": ["projections"]}) == 1
-
-
-def test_mixed_type_axes_are_decoded_to_one_sorted_list():
-    # The live answer encodes `time` as a JSON string {"ints": [...], "strings": [...]}.
+def test_the_dataset_is_part_of_every_data_route():
     urls = []
 
     def fetch(url, body=None):
         urls.append(url)
-        return recorded("destine-catalogue-axes-time.json")
+        return {"summaries": {}, "requests": [], "locations": []}
 
-    axes = dt.Catalogue("https://c.test", fetch=fetch).axes(
-        {"date": ["20140101"], "param": ["167"]}
+    cat = dt.Catalogue("extremes-dt", "https://c.test", fetch=fetch)
+    cat.axes({"stream": ["oper"]})
+    cat.count({"stream": ["oper"]})
+    assert urls == [
+        "https://c.test/ai-catalogue/dataset/extremes-dt/stac?stream=oper",
+        "https://c.test/ai-catalogue/dataset/extremes-dt/mars-requests",
+    ]
+
+
+def test_recorded_empty_answer_means_no_data():
+    cat = dt.Catalogue(
+        "climate-dt",
+        "https://c.test",
+        fetch=lambda u, b=None: recorded("destine-catalogue-mars-requests-empty.json"),
     )
+    assert cat.locations({"param": ["167"]}) == []
+    assert cat.count({"param": ["167"]}) == 0
+
+
+def test_recorded_mars_requests_answer_counts_matches():
+    cat = dt.Catalogue(
+        "climate-dt",
+        "https://c.test",
+        fetch=lambda u, b=None: recorded("destine-catalogue-mars-requests-prefix.json"),
+    )
+    assert cat.count({"activity": ["projections"]}) == 1  # one request, held at two locations
+
+
+def test_locations_and_count_share_one_answer():
+    # One POST answers both questions; asking twice for the same selection costs one request.
+    sent = []
+
+    def fetch(url, body=None):
+        sent.append(url)
+        return recorded("destine-catalogue-mars-requests-july2040.json")
+
+    cat = dt.Catalogue("climate-dt", "https://c.test", fetch=fetch)
+    sel = {"param": ["228004"]}
+    assert cat.count(sel) == 1 and len(cat.locations(sel)) == 1 and cat.count(sel) == 1
+    assert len(sent) == 1
+    cat.count({"param": ["228005"]})
+    assert len(sent) == 2
+
+
+def test_mixed_type_axes_keep_every_value_as_text():
+    # The live STAC summaries list `time` as one mixed list: strings 0000-0900, integers 1000-2300.
+    urls = []
+
+    def fetch(url, body=None):
+        urls.append(url)
+        return recorded("destine-catalogue-stac-time.json")
+
+    cat = dt.Catalogue("climate-dt", "https://c.test", fetch=fetch)
+    axes = cat.axes({"date": ["20140101"], "param": ["167"]})
     assert axes["time"] == HOURS
     assert axes["generation"] == ["2"] and axes["param"] == ["167"] and axes["date"] == ["20140101"]
-    assert urls == ["https://c.test/api/v2/axes/?date=20140101/to/20140101&param=167"]
+    assert urls == [
+        "https://c.test/ai-catalogue/dataset/climate-dt/stac?date=20140101/to/20140101&param=167"
+    ]
 
 
-def test_recorded_axes_answer_lists_monthly_time_mean_params():
+def test_recorded_stac_answer_lists_monthly_time_mean_params():
     cat = dt.Catalogue(
-        "https://c.test", fetch=lambda u, b=None: recorded("destine-catalogue-axes-clmn.json")
+        "climate-dt",
+        "https://c.test",
+        fetch=lambda u, b=None: recorded("destine-catalogue-stac-clmn.json"),
     )
     axes = cat.axes({"stream": ["clmn"]})
     assert "228004" in axes["param"] and "167" not in axes["param"]
     assert axes["year"] == ["2040"] and axes["month"] == ["7"] and axes["generation"] == ["2"]
+
+
+def test_a_stac_answer_without_a_match_has_no_axes():
+    cat = dt.Catalogue("climate-dt", "https://c.test", fetch=lambda u, b=None: {"summaries": {}})
+    assert cat.axes({"param": ["3"]}) == {}
 
 
 def test_axes_queries_stay_short():
@@ -315,12 +380,12 @@ def test_axes_queries_stay_short():
 
     def fetch(url, body=None):
         urls.append(url)
-        return {}
+        return {"summaries": {}}
 
-    cat = dt.Catalogue("https://c.test", fetch=fetch)
+    cat = dt.Catalogue("climate-dt", "https://c.test", fetch=fetch)
     every_other_day = _days("1990-01-01", "2014-12-31")[::2]  # runs of consecutive days stay short
     cat.axes({"stream": ["clte"], "date": every_other_day})
-    assert urls == ["https://c.test/api/v2/axes/?stream=clte"]
+    assert urls == ["https://c.test/ai-catalogue/dataset/climate-dt/stac?stream=clte"]
 
 
 def test_selection_expands_mars_ranges():
@@ -504,8 +569,8 @@ def test_all_hours_survive_the_mixed_type_time_axis(monkeypatch, capsys):
     assert d["request"]["time"] == "/".join(HOURS)
     assert d["request"]["date"] == "20140101/20140102"
     assert d["request"]["resolution"] == "standard" and d["request"]["stream"] == "clte"
-    located = [b for u, b in fake.calls if u.endswith("/catalogue/locations")]
-    assert located[-1]["time"] == HOURS[10:]  # the hours the first answer dropped, asked again
+    asked = [b for u, b in fake.calls if u.endswith("/climate-dt/mars-requests")]
+    assert asked[-1]["time"] == HOURS[10:]  # the hours the first answer dropped, asked again
 
 
 def test_extremes_dt_takes_the_latest_catalogue_date(monkeypatch, capsys):
@@ -520,7 +585,7 @@ def test_extremes_dt_takes_the_latest_catalogue_date(monkeypatch, capsys):
 
 # --- dates: the catalogue matches plain values or only `to` ranges; both validate ------------
 
-DATE_MODES = ["plain", "ranges"]
+DATE_MODES = ["both", "plain", "ranges"]
 EXTREMES_GAP = {
     "class": "d1",
     "dataset": "extremes-dt",
@@ -558,10 +623,10 @@ def test_hourly_request_over_one_day_validates(monkeypatch, capsys, mode):
 @pytest.mark.parametrize("mode", DATE_MODES)
 def test_days_with_a_gap_validate_and_keep_their_form(mode):
     fake = FakeOmnicat(dates=mode)
-    res = dt.validate(dict(EXTREMES_GAP), dt.Catalogue("https://c.test", fetch=fake))
+    res = dt.validate(dict(EXTREMES_GAP), dt.Catalogue("extremes-dt", "https://c.test", fetch=fake))
     assert res["errors"] == [], res["errors"]
     assert res["request"]["date"] == "20261007/20261009/20261010"
-    if mode == "ranges":  # one run per stretch of consecutive days
+    if mode != "plain":  # one run per stretch of consecutive days
         assert {t for f, t in fake.dated_calls() if f == "ranges"} == {
             "20261007/to/20261007/20261009/to/20261010"
         }
@@ -586,8 +651,9 @@ def test_a_date_outside_the_catalogue_is_unavailable(monkeypatch, capsys, mode):
     assert e["axis"] == "date" and e["values"] == ["20261020"]
 
 
-def test_ranges_are_the_first_form_and_the_only_one_when_they_match(monkeypatch, capsys):
-    fake = FakeOmnicat(dates="ranges")
+@pytest.mark.parametrize("mode", ["both", "ranges"])
+def test_ranges_are_the_first_form_and_the_only_one_when_they_match(monkeypatch, capsys, mode):
+    fake = FakeOmnicat(dates=mode)
     run(monkeypatch, capsys, "request", "extremes-dt", "--param", "2t", fake=fake)
     assert fake.dated_calls() and {f for f, _ in fake.dated_calls()} == {"ranges"}
 
@@ -604,7 +670,7 @@ def test_plain_dates_cost_one_extra_request_and_are_remembered(monkeypatch, caps
 
 def test_a_miss_after_ranges_matched_is_not_asked_again_as_plain_dates():
     fake = FakeOmnicat(dates="ranges")
-    cat = dt.Catalogue("https://c.test", fetch=fake)
+    cat = dt.Catalogue("extremes-dt", "https://c.test", fetch=fake)
     base = {"class": ["d1"], "dataset": ["extremes-dt"], "stream": ["oper"]}
     assert cat.count({**base, "date": ["20261010"]}) == 1
     before = len(fake.calls)
@@ -614,7 +680,7 @@ def test_a_miss_after_ranges_matched_is_not_asked_again_as_plain_dates():
 
 def test_a_date_that_matches_in_neither_form_costs_two_requests_once():
     fake = FakeOmnicat(dates="ranges")
-    cat = dt.Catalogue("https://c.test", fetch=fake)
+    cat = dt.Catalogue("extremes-dt", "https://c.test", fetch=fake)
     base = {"class": ["d1"], "dataset": ["extremes-dt"], "stream": ["oper"]}
     assert cat.count({**base, "date": ["20261020"]}) == 0
     assert [f for f, _ in fake.dated_calls()] == ["ranges", "plain"]
@@ -622,7 +688,7 @@ def test_a_date_that_matches_in_neither_form_costs_two_requests_once():
 
 def test_relative_dates_are_never_written_as_ranges():
     fake = FakeOmnicat(dates="plain")
-    cat = dt.Catalogue("https://c.test", fetch=fake)
+    cat = dt.Catalogue("extremes-dt", "https://c.test", fetch=fake)
     cat.count({"class": ["d1"], "dataset": ["extremes-dt"], "date": ["-1"]})
     assert [f for f, _ in fake.dated_calls()] == ["plain"]
 
@@ -769,17 +835,27 @@ def no_config(url, body=None):
     raise dt.CatalogueUnavailable(f"HTTP 404 from {url.split('?')[0]}", status=404)
 
 
-def test_http_error_keeps_its_status(monkeypatch):
+@pytest.mark.parametrize(
+    "body, detail",
+    [
+        (b'{"detail":"Not Found"}', "Not Found"),
+        (b'{"detail":"Unknown dataset"}', "Unknown dataset"),
+        (b"null", "null"),  # what the STAC route answers for an unknown dataset
+        (b"<html>414 Request-URI Too Large</html>", ""),
+        (b"", ""),
+    ],
+)
+def test_http_error_keeps_its_status_and_detail(monkeypatch, body, detail):
     import io
     import urllib.error
 
     def urlopen(req, timeout=None):
-        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(body))
 
     monkeypatch.setattr(dt.urllib.request, "urlopen", urlopen)
     with pytest.raises(dt.CatalogueUnavailable) as e:
         dt._catalogue_fetch("https://c.test/ai-catalogue/config")
-    assert e.value.status == 404
+    assert e.value.status == 404 and e.value.detail == detail
 
 
 def test_options_on_a_host_without_the_catalogue_api_is_a_wrong_address(
@@ -794,6 +870,81 @@ def test_options_on_a_host_without_the_catalogue_api_is_a_wrong_address(
     assert "/ai-catalogue/config" in cap.err and "DESTINE_CATALOGUE_URL" in cap.err
     assert "cannot reach" not in cap.err and "ECMWF status" not in cap.err
     assert json.loads(cap.out)["blocked"]["blocked"].startswith("the host https://other.test")
+
+
+def test_wrong_address_report_names_the_routes_the_client_uses(monkeypatch, capsys, quiet_status):
+    monkeypatch.setattr(dt, "_catalogue_fetch", no_config)
+    assert dt.main(["options", "climate-dt", "--axis", "param"]) == 4
+    err = capsys.readouterr().err
+    assert "/ai-catalogue/dataset/<dataset>/stac" in err and "/mars-requests" in err
+    for removed in ("/api/v2/axes/", "/catalogue/locations", "/catalogue/mars-requests"):
+        assert removed not in err
+
+
+def removed_routes(url, body=None):
+    """The live catalogue's answer to a route it no longer serves: 404 {"detail": "Not Found"}."""
+    if url.endswith("/ai-catalogue/config"):
+        return CONFIG
+    raise dt.CatalogueUnavailable(f"HTTP 404 from {url.split('?')[0]}", 404, "Not Found")
+
+
+def unknown_dataset(url, body=None):
+    if url.endswith("/ai-catalogue/config"):
+        return CONFIG
+    raise dt.CatalogueUnavailable(f"HTTP 404 from {url.split('?')[0]}", 404, "Unknown dataset")
+
+
+def test_a_removed_data_route_is_a_changed_api_not_an_outage(monkeypatch, capsys):
+    # The status feed must not be asked: ECMWF cannot report a route that was dropped.
+    monkeypatch.setattr(
+        dt.ecmwf_status, "outage_report", lambda *a: pytest.fail("asked the ECMWF status feed")
+    )
+    code, d, _ = run(monkeypatch, capsys, *MONTHLY_JULY_2040, fake=removed_routes)
+    assert code == 0 and d["validated"] is False
+    text = "\n".join(d["warnings"])
+    assert "NOT validated" in text and "the catalogue API changed" in text
+    assert "could not be reached" not in text and "ECMWF status" not in text
+    assert d["address"] == dt.LUMI and d["request"]["stream"] == "clmn"
+
+
+def test_options_on_a_changed_api_is_blocked_with_steps(monkeypatch, capsys):
+    monkeypatch.setattr(
+        dt.ecmwf_status, "outage_report", lambda *a: pytest.fail("asked the ECMWF status feed")
+    )
+    monkeypatch.setattr(dt, "_catalogue_fetch", removed_routes)
+    code = dt.main(["options", "climate-dt", "--axis", "param", "--json"])
+    cap = capsys.readouterr()
+    assert code == 4
+    assert "BLOCKED: the catalogue API changed" in cap.err
+    assert "HTTP 404" in cap.err and "DESTINE_CATALOGUE_URL" in cap.err
+    assert "cannot reach" not in cap.err and "ECMWF reports" not in cap.err
+    b = json.loads(cap.out)["blocked"]
+    assert b["blocked"].startswith("the catalogue API changed") and len(b["user_steps"]) >= 3
+
+
+def test_an_unknown_dataset_is_named(monkeypatch, capsys):
+    code, d, _ = run(monkeypatch, capsys, "request", "extremes-dt", fake=unknown_dataset)
+    assert code == 0 and d["validated"] is False
+    text = "\n".join(d["warnings"])
+    assert "NOT validated" in text and "does not know the dataset 'extremes-dt'" in text
+    assert "could not be reached" not in text
+
+
+def test_options_names_an_unknown_dataset(monkeypatch, capsys):
+    monkeypatch.setattr(dt, "_catalogue_fetch", unknown_dataset)
+    assert dt.main(["options", "extremes-dt", "--axis", "param"]) == 4
+    err = capsys.readouterr().err
+    assert "BLOCKED: the catalogue does not know the dataset 'extremes-dt'" in err
+    assert "cannot reach" not in err
+
+
+def test_the_fake_serves_only_the_routes_the_live_catalogue_has():
+    fake = FakeOmnicat()
+    with pytest.raises(dt.CatalogueUnavailable) as e:
+        fake("https://c.test/ai-catalogue/dataset/on-demand-extremes-dt/stac?stream=oper")
+    assert e.value.status == 404
+    with pytest.raises(AssertionError, match="must not use"):
+        fake("https://c.test/api/v2/axes/?stream=oper")
 
 
 def test_options_still_reports_an_outage_for_other_failures(monkeypatch, capsys, quiet_status):

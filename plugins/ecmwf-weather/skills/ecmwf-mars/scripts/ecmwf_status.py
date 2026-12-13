@@ -46,13 +46,11 @@ SERVICES = {
     # DestinE has no machine-readable status; maintenance is announced as platform news.
     "destine": ([], [], None),
     "destine-catalogue": ([], [], None),  # ECMWF's DestinE data catalogue (Omnicat)
-    # ECMWF's OGC API EDR service (ERA5 point series) runs on DestinE infrastructure.
-    "era5-edr": ([], [], None),
     # The MCP router publishes its own status (SERVICE_STATUS), not on status.ecmwf.int.
     "mcp": ([], [], None),
 }
 # Services whose status comes only from the DestinE platform news.
-DESTINE_HOSTED = ("destine", "destine-catalogue", "era5-edr")
+DESTINE_HOSTED = ("destine", "destine-catalogue")
 # Services that publish their own status document: {"status", "services": [{name, reachable,
 # error}]}.
 SERVICE_STATUS = {"mcp": "https://mcp.ecmwf.int/status"}

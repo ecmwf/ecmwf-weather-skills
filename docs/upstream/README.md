@@ -12,9 +12,10 @@ Not filed. Each needs the maintainer's approval; then: `python3 scripts/upstream
 |---|---|---|---|
 | [fixed](https://github.com/ecmwf/earthkit-meteo/issues/212) | `ecmwf/earthkit-meteo` | thermo.wet_bulb_temperature_from_dewpoint: default t_method='bisect' fails on 2-D input | [`meteo-wet-bulb-bisect-2d.py`](meteo-wet-bulb-bisect-2d.py) |
 | [fixed](https://github.com/ecmwf/earthkit-meteo/issues/213) | `ecmwf/earthkit-meteo` | score: error message names a non-existent 'earthkit-meteo[score]' extra (it is [scores]) | [`meteo-scores-extra-name.py`](meteo-scores-extra-name.py) |
-| [filed](https://github.com/ecmwf/earthkit-meteo/issues/214) | `ecmwf/earthkit-meteo` | xarray results keep the first input's name and long_name (relative humidity named '2t') | [`meteo-xarray-output-keeps-input-name.py`](meteo-xarray-output-keeps-input-name.py) |
+| [fixed](https://github.com/ecmwf/earthkit-meteo/issues/214) | `ecmwf/earthkit-meteo` | xarray results keep the first input's name and long_name (relative humidity named '2t') | [`meteo-xarray-output-keeps-input-name.py`](meteo-xarray-output-keeps-input-name.py) |
+| [filed](https://github.com/ecmwf/earthkit-meteo/issues/257) | `ecmwf/earthkit-meteo` | 1.4.0: every thermo function raises ModuleNotFoundError: No module named 'scipy' on a plain install (scipy is only in the [cape] extra) | [`meteo-thermo-needs-undeclared-scipy.py`](meteo-thermo-needs-undeclared-scipy.py) |
 | [filed](https://github.com/ecmwf/earthkit-plots/issues/260) | `ecmwf/earthkit-plots` | geo.spaghetti rejects an ensemble DataArray despite documenting xarray input; error message unformatted | [`plots-spaghetti-xarray.py`](plots-spaghetti-xarray.py) |
-| [filed](https://github.com/ecmwf/earthkit-plots/issues/261) | `ecmwf/earthkit-plots` | quickplot docstring recommends ekp.plot(), which does not exist | [`plots-quickplot-doc-ekp-plot.py`](plots-quickplot-doc-ekp-plot.py) |
+| [fixed](https://github.com/ecmwf/earthkit-plots/issues/261) | `ecmwf/earthkit-plots` | quickplot docstring recommends ekp.plot(), which does not exist | [`plots-quickplot-doc-ekp-plot.py`](plots-quickplot-doc-ekp-plot.py) |
 | [filed](https://github.com/ecmwf/earthkit-plots/issues/262) | `ecmwf/earthkit-plots` | TimeSeries.quantiles fails on a (member, time) DataArray | [`plots-timeseries-quantiles-xarray.py`](plots-timeseries-quantiles-xarray.py) |
 | [filed](https://github.com/ecmwf/earthkit-transforms/issues/133) | `ecmwf/earthkit-transforms` | spatial.reduce returns NaN for western-hemisphere polygons when longitudes run 0-360 | [`transforms-spatial-reduce-0-360.py`](transforms-spatial-reduce-0-360.py) |
 | [filed](https://github.com/ecmwf/earthkit-transforms/issues/134) | `ecmwf/earthkit-transforms` | spatial.reduce(..., return_as='pandas') crashes (return_as passed on to nanmean) | [`transforms-spatial-reduce-return-as-pandas.py`](transforms-spatial-reduce-return-as-pandas.py) |
@@ -99,7 +100,7 @@ Found while writing verified earthkit recipes for the ECMWF agent skills (https:
 
 ## xarray results keep the first input's name and long_name (relative humidity named '2t')
 
-Repository: `ecmwf/earthkit-meteo` · bug · [filed](https://github.com/ecmwf/earthkit-meteo/issues/214)
+Repository: `ecmwf/earthkit-meteo` · bug · [fixed](https://github.com/ecmwf/earthkit-meteo/issues/214)
 
 **What happens:** name '2t', long_name '2 metre temperature', units '%', standard_name 'relative_humidity'.
 
@@ -109,7 +110,7 @@ Repository: `ecmwf/earthkit-meteo` · bug · [filed](https://github.com/ecmwf/ea
 
 ```python
 # /// script
-# dependencies = ["earthkit-meteo==1.2.0", "numpy", "xarray"]
+# dependencies = ["earthkit-meteo==1.2.0", "numpy", "xarray", "scipy"]
 # ///
 """xarray outputs keep the first input's name and attributes (relative humidity named '2t')."""
 
@@ -137,6 +138,44 @@ print(
 **Suggested fix:** Set name/long_name in the xarray dispatcher from the same metadata used for FieldList outputs.
 
 **Workaround:** Rename and reset attributes on the result.
+
+Found while writing verified earthkit recipes for the ECMWF agent skills (https://github.com/ecmwf/ecmwf-weather-skills).
+
+## 1.4.0: every thermo function raises ModuleNotFoundError: No module named 'scipy' on a plain install (scipy is only in the [cape] extra)
+
+Repository: `ecmwf/earthkit-meteo` · bug · [filed](https://github.com/ecmwf/earthkit-meteo/issues/257)
+
+**What happens:** ModuleNotFoundError: No module named 'scipy', raised while earthkit-utils' dispatcher imports earthkit.meteo.thermo.array, whose cape_cin.py does `from scipy import interpolate` at import time. Every function in earthkit.meteo.thermo is affected (earthkit.meteo.wind is not). earthkit-meteo 1.4.0 lists scipy only under the cape, scores and stats extras; 1.3.0 returns 52.5 % for the same call. Seen with earthkit-meteo 1.4.0, earthkit-utils 1.1.0, numpy 2.5.5, Python 3.14.5, x86_64 Linux.
+
+**Expected:** thermo.relative_humidity_from_dewpoint works with the packages earthkit-meteo requires (numpy, deprecation, earthkit-utils), as in 1.3.0; scipy is needed only by the CAPE/CIN functions, and those could name the missing [cape] extra.
+
+**Reproducer** (self-contained; `uv run --script repro.py`):
+
+```python
+# /// script
+# dependencies = ["earthkit-meteo==1.4.0", "numpy"]
+# ///
+"""Every thermo function needs scipy, which is not an install requirement of earthkit-meteo."""
+
+import importlib.util
+
+import numpy as np
+from earthkit.meteo import thermo
+
+assert importlib.util.find_spec("scipy") is None, "scipy is installed: not a valid reproducer"
+
+t = np.array([293.15])  # 20 degC
+td = np.array([283.15])  # 10 degC
+try:
+    rh = thermo.relative_humidity_from_dewpoint(t, td)
+    print("NOT REPRODUCED: relative humidity", rh, "%")
+except ModuleNotFoundError as e:
+    print("REPRODUCED:" if e.name == "scipy" else "NOT REPRODUCED:", e)
+```
+
+**Suggested fix:** Import scipy inside the CAPE/CIN functions that need it (scipy.interpolate.RegularGridInterpolator in cape_cin.py), as stats/array/extreme_values.py already does for scipy.stats.lmoment, and raise an error that names the [cape] extra when it is missing. Or declare scipy as a requirement.
+
+**Workaround:** Install scipy (pip install 'earthkit-meteo[cape]'), or pin earthkit-meteo<1.4.
 
 Found while writing verified earthkit recipes for the ECMWF agent skills (https://github.com/ecmwf/ecmwf-weather-skills).
 
@@ -185,7 +224,7 @@ Found while writing verified earthkit recipes for the ECMWF agent skills (https:
 
 ## quickplot docstring recommends ekp.plot(), which does not exist
 
-Repository: `ecmwf/earthkit-plots` · bug · [filed](https://github.com/ecmwf/earthkit-plots/issues/261)
+Repository: `ecmwf/earthkit-plots` · bug · [fixed](https://github.com/ecmwf/earthkit-plots/issues/261)
 
 **What happens:** AttributeError for ekp.plot — users and coding agents follow the docstring.
 

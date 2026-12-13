@@ -1,0 +1,92 @@
+{
+ "type": "Collection",
+ "id": "climate-dt",
+ "stac_version": "1.0.0",
+ "license": "proprietary",
+ "summaries": {
+  "class": [
+   "d1"
+  ],
+  "dataset": [
+   "climate-dt"
+  ],
+  "stream": [
+   "clte"
+  ],
+  "activity": [
+   "baseline"
+  ],
+  "resolution": [
+   "standard"
+  ],
+  "expver": [
+   "0001"
+  ],
+  "experiment": [
+   "hist"
+  ],
+  "generation": [
+   2
+  ],
+  "model": [
+   "ifs-nemo"
+  ],
+  "realization": [
+   1
+  ],
+  "type": [
+   "fc"
+  ],
+  "date": [
+   20140101
+  ],
+  "time": [
+   "0000",
+   "0100",
+   "0200",
+   "0300",
+   "0400",
+   "0500",
+   "0600",
+   "0700",
+   "0800",
+   "0900",
+   1000,
+   1100,
+   1200,
+   1300,
+   1400,
+   1500,
+   1600,
+   1700,
+   1800,
+   1900,
+   2000,
+   2100,
+   2200,
+   2300
+  ],
+  "levtype": [
+   "sfc"
+  ],
+  "param": [
+   167
+  ]
+ },
+ "selection": {
+  "class": "d1",
+  "dataset": "climate-dt",
+  "activity": "baseline",
+  "experiment": "hist",
+  "generation": "2",
+  "model": "ifs-nemo",
+  "realization": "1",
+  "expver": "0001",
+  "stream": "clte",
+  "resolution": "standard",
+  "type": "fc",
+  "levtype": "sfc",
+  "date": "20140101",
+  "param": "167"
+ }
+}

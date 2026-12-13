@@ -60,9 +60,6 @@ PROBES = {
     "ads": "https://ads.atmosphere.copernicus.eu/api/catalogue/v1/collections?limit=1",
     "ecds": "https://ecds.ecmwf.int/api/catalogue/v1/collections?limit=1",
     "destine": "https://polytope.lumi.apps.dte.destination-earth.eu/api/v1/test",
-    # The ERA5 collection the cds-ads skill reads (era5-point falls back to the CDS without it).
-    "era5-edr": "https://polytope-edr.lumi.apps.dte.destination-earth.eu/collections/"
-    "era5-single-levels?f=json",
     "destine-mn5": "https://polytope.mn5.apps.dte.destination-earth.eu/api/v1/test",
     "polytope-collections": "https://polytope.ecmwf.int/api/v1/collections",  # 401 = present
     "destine-lumi-collections": "https://polytope.lumi.apps.dte.destination-earth.eu/api/v1/collections",
@@ -72,9 +69,13 @@ PROBES = {
     ),
     "destine-news": st.DESTINE_NEWS,
     # ECMWF's production DestinE data catalogue (Omnicat), the one destine.py uses: when it
-    # moves, update CATALOGUE_URL in ecmwf-destine/scripts/destine.py too. The MCP's catalogue
-    # backend (a different deployment) is probed through MCP_PROBES.
-    "destine-catalogue": "https://catalogue.lumi.apps.dte.destination-earth.eu/health",
+    # moves, update CATALOGUE_URL in ecmwf-destine/scripts/destine.py too. The probe is a small
+    # STAC read of a data route destine.py asks (its /health kept answering when the routes
+    # destine.py used were removed). The MCP's catalogue backend (a different deployment) is
+    # probed through MCP_PROBES.
+    "destine-catalogue": "https://catalogue.lumi.apps.dte.destination-earth.eu"
+    "/ai-catalogue/dataset/climate-dt/stac?stream=clmn&experiment=ssp3-7.0&model=ifs-fesom"
+    "&param=228004",
     "mcp": st.SERVICE_STATUS["mcp"],
 }
 PRESENT = {401, 403, 405}

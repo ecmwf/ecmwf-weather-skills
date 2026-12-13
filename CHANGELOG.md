@@ -57,6 +57,45 @@ The four workflows now only read the repository.
   token in a file or file name (also one that follows another JWT's header), and still checks `ANTHROPIC_API_KEY` when it is set.
 - `AGENTS.md` describes the four workflows and says that third-party actions must be pinned to
   full commit SHAs, which the repository setting `sha_pinning_required` enforces.
+- `ecmwf-destine`: the link to hosted notebooks with Polytope pre-configured (Insula Code) points
+  to the DestinE service page, because `code.insula.destine.eu` is offline.
+
+### Removed
+
+- `cds.py era5-point` no longer reads ERA5 from ECMWF's OGC API EDR service, and its `--route`
+  option is gone. That service stopped updating on 2026-10-01 while it still claimed data to
+  about five days ago, and its access terms were never confirmed. ERA5 point series now always
+  come from the CDS dataset `reanalysis-era5-single-levels-timeseries`: they need a CDS key and
+  the ERA5 licence accepted once, and the request queues for about a minute. Without a key the
+  script prints a BLOCKED report with the steps to get one; `--dry-run` still validates and
+  costs the request without a key. `era5-point` accepts only `--store cds` (it used to accept
+  `ads` and `ecds` and then report a key for the wrong store). The `era5-edr` entry of the service status map and the
+  endpoint check are removed too.
+
+### Fixed
+
+- `ecmwf-destine`: answers about DestinE data now credit both the European Union and the
+  Destination Earth Platform. The skill and `destine.py` give the exact sentence of the terms
+  (3.4) without brackets; the terms' template stays in the `template` field.
+- earthkit-meteo 1.4.0 imports SciPy in every `thermo` function (relative humidity, dewpoint,
+  wet bulb, potential temperature) and does not declare it, so the humidity recipe failed with
+  `No module named 'scipy'` (reported as earthkit-meteo#257). The recipe, `obs.py` and the skill's notes now declare
+  `scipy>=1.16`, and a test checks that every script or recipe calling `thermo` does.
+- Two upstream reports are fixed: earthkit-plots#261 (`ekp.plot` exists from 1.0.5) and
+  earthkit-meteo#214 (xarray results are named for the computed quantity from 1.4.0). The
+  earthkit skill's pitfalls and recipes no longer tell agents to avoid `ekp.plot` or to rename
+  xarray results. earthkit-plots#260 is closed upstream but `geo.spaghetti` still rejects an
+  ensemble DataArray on 1.1.0, so its workaround stays.
+- Generated references follow the newest earthkit releases (earthkit-data 1.4.0, earthkit-meteo
+  1.4.0, earthkit-plots 1.1.0, earthkit-utils 1.1.0) and the current WMO station list.
+- `ecmwf-destine`: `request` and `options` work again. The DestinE catalogue replaced its
+  `/api/v2/axes/`, `/catalogue/locations` and `/catalogue/mars-requests` routes with
+  `/ai-catalogue/dataset/<dataset>/stac` and `/ai-catalogue/dataset/<dataset>/mars-requests`;
+  `destine.py` now reads those (one request answers both the locations and the count). A
+  catalogue that has dropped a route is reported as "the catalogue API changed" (BLOCKED report
+  for `options`, "NOT validated" for `request`) instead of "could not be reached", and an
+  unknown dataset is named. `make check-endpoints` now probes a catalogue data route, so a
+  removed API fails the check.
 
 ## [0.9.0] - 2026-11-08
 

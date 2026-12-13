@@ -64,7 +64,7 @@ Code for each: `references/recipes.md` — every block there runs in this reposi
 | earthkit-data | read, fetch, select, convert, write | `earthkit-data>=1.2` with `findlibs>=0.1.4` (+ `[ecmwf-opendata]`, `[cds]`, `[mars]`, `[polytope]`) |
 | earthkit-plots | maps, figures, time series in ECMWF styles | `earthkit-plots>=1.0` |
 | earthkit-transforms | ensemble, temporal, climatology, spatial statistics | `earthkit-transforms[all]>=1.0` (plain install fails on import) |
-| earthkit-meteo | meteorological quantities, extremes, scores | `earthkit-meteo>=1.2.1` (scores: `[scores]`) |
+| earthkit-meteo | meteorological quantities, extremes, scores | `earthkit-meteo>=1.2.1` (scores: `[scores]`; `thermo`: add `scipy>=1.16`) |
 | earthkit-geo | regrid, nearest point, distances, country/NUTS shapes | `earthkit-geo>=1.1` |
 | earthkit-hydro | river networks, upstream/downstream, catchments | `earthkit-hydro>=1.4` |
 | earthkit-utils | unit conversion, array namespaces | `earthkit-utils>=1.0` |

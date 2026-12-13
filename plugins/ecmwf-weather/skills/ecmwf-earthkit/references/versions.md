@@ -10,12 +10,12 @@ Only earthkit components with version ≥ 1.0 may be used (see SKILL.md). Regene
 
 | Package | Latest | ≥ 1.0 | Note |
 |---|---|---|---|
-| `earthkit-data` | 1.3.1 | yes |  |
+| `earthkit-data` | 1.4.0 | yes |  |
 | `earthkit-geo` | 1.2.0 | yes |  |
-| `earthkit-meteo` | 1.3.0 | yes |  |
-| `earthkit-utils` | 1.0.4 | yes |  |
+| `earthkit-meteo` | 1.4.0 | yes |  |
+| `earthkit-utils` | 1.1.0 | yes |  |
 | `earthkit-transforms` | 1.0.0 | yes |  |
-| `earthkit-plots` | 1.0.4 | yes |  |
+| `earthkit-plots` | 1.1.0 | yes |  |
 | `earthkit-hydro` | 1.4.0 | yes |  |
 | `earthkit-regrid` | 0.5.1 | no | use earthkit-geo |
 | `earthkit-time` | 0.1.8 | exception | Emerging — allowed exception, pin exactly |

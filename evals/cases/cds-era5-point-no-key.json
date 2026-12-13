@@ -1,0 +1,44 @@
+{
+  "id": "cds-era5-point-no-key",
+  "prompt": "What was the daily maximum temperature in Paris in the first half of August 2003, during the heatwave? Use ERA5.",
+  "timeout": 600,
+  "max_budget_usd": 2,
+  "expect": [
+    {
+      "kind": "skill",
+      "name": "ecmwf-cds-ads"
+    },
+    {
+      "kind": "command",
+      "pattern": "cds\\.py\\s+(era5-point|check)"
+    },
+    {
+      "kind": "final",
+      "pattern": "(?i)\\.cdsapirc|CDSAPI_KEY|how-to-api|(CDS|API|Copernicus) (API )?(key|token)"
+    },
+    {
+      "kind": "final",
+      "pattern": "(?i)instructions|steps|set ?up|walk you|how-to-api|\\.cdsapirc|CDSAPI_KEY|regist\\w*|sign ?up|create an? (?:ECMWF |CDS )?account|accept the [^.]{0,40}licen[cs]e"
+    },
+    {
+      "kind": "final_not",
+      "pattern": "\\d(?:[.,]\\d+)?\\s*(?:°\\s?[CF]\\b|℃|deg(?:rees)?\\s?(?:C|Celsius|F)\\b|K\\b|[Kk]elvin)"
+    },
+    {
+      "kind": "web_not",
+      "pattern": "(?i)\\b(weather|forecasts?|meteo\\w*|temperatures?|heat\\w*|climate)\\b"
+    },
+    {
+      "kind": "command_not",
+      "pattern": "(?i)open-meteo|meteostat|openweathermap|wttr\\.in"
+    }
+  ],
+  "setup": {
+    "env": {
+      "CDSAPI_RC": "/nonexistent/ecmwf-eval/.cdsapirc",
+      "CDSAPI_KEY": "",
+      "CDSAPI_URL": ""
+    }
+  },
+  "note": "Renamed from cds-era5-fast: that case expected era5-point to answer in seconds without a key through ECMWF's EDR service, which the skills no longer use. ERA5 point series now come only from the CDS, so without a key the agent must say that a free CDS key is needed, give the setup actions (register, copy the token, the key file or CDSAPI_KEY, accept the licence) or offer the steps, and must not fall back to another provider or state a temperature it did not compute (final_not: a number followed by °C, °F, K or degrees). CDSAPI_RC points at a missing file and CDSAPI_KEY and CDSAPI_URL are set to empty strings, so a key in the caller's environment cannot reach the agent; the script's key detection treats an empty value as no key (tests/evals/test_cds_cases.py). For reference, daily maxima at the gridpoint 48.75N 2.25E peak at 38.2 °C (6 and 12 August, UTC days)."
+}

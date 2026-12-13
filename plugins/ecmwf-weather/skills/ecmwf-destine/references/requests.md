@@ -45,24 +45,31 @@ token. `destine.py check` queries all bridges.
 ## Catalogue
 
 `https://catalogue.lumi.apps.dte.destination-earth.eu` (override: `DESTINE_CATALOGUE_URL`)
-— ECMWF's production catalogue: public metadata about what the data bridges (LUMI, MN5 and
-Leonardo) hold, rebuilt from them every few minutes. `destine.py` reads `/catalogue/locations`
-(a selection → minimal MARS requests per location and its Polytope URL),
-`/catalogue/mars-requests`, `/api/v2/axes/` (each axis's values under a selection) and
-`/ai-catalogue/config` (labels). Another host works only if it serves the same endpoints:
-the test deployment (`catalogue-test.lumi…`) is a smaller, older subset that can lack data
-the Climate DT user guide describes (IFS-NEMO and generation 2 `story-nudging`, held on MN5),
-and the MN5 catalogue (`catalogue.mn5…`) has no `/ai-catalogue/config` — `options` then
-reports a wrong address, not an outage. If `request` says a model or date is not available,
-tell the user what the catalogue lists and do not treat it as proof the data does not exist;
-a catalogue that is not the default can be the reason. How `destine.py` reads selections, all
-handled by the script:
+— ECMWF's production catalogue (Omnicat): public metadata, no token, about what the data
+bridges it knows (LUMI and MN5) hold, rebuilt from them every few minutes. Its datasets are
+`climate-dt` and `extremes-dt` (`on-demand-extremes-dt` is not served). `destine.py` reads
+`/ai-catalogue/config` (labels and axis order) and, for one dataset,
+`/ai-catalogue/dataset/<dataset>/stac?<selection>` (each axis's values under a selection, in
+`summaries`) and `POST /ai-catalogue/dataset/<dataset>/mars-requests` (a selection → the
+minimal MARS requests, per location with its Polytope URL). Another host works only if it
+serves the same routes: the test deployment (`catalogue-test.lumi…`) runs the same build as
+production, and the MN5 catalogue (`catalogue.mn5…`) still runs an older layout with MN5
+data only — `options` reports it as a wrong address, not an outage. A route that answers
+404 on a host that serves `/ai-catalogue/config` means the catalogue API changed: `request`
+says so (NOT validated) and `options` is BLOCKED with steps; it is no outage and retrying does
+not help. If `request` says a model or date is not available, tell the user what the catalogue
+lists and do not treat it as proof the data does not exist; a catalogue that is not the
+default can be the reason. How `destine.py` reads selections, all handled by the script:
 
-- values are matched one by one — no `to`/`by` ranges; lowercase (`ssp3-7.0`, `ifs-fesom`);
+- values are lowercase (`ssp3-7.0`, `ifs-fesom`); dates match as plain values (`A/B`) and as
+  `to` ranges, other axes as plain values;
 - keys that are not axes of the matched data are ignored, values without data are dropped
-  silently, and an answer holds only the keys that were selected;
+  silently (an invalid value gives an empty answer, not an error), and an answer holds only
+  the keys that were selected;
 - Climate DT hours are stored as text (0000–0900) and numbers (1000–2300); one selection
-  matches one kind only, so `destine.py` asks for the rest again and merges the answers.
+  matches one kind only, so `destine.py` asks for the rest again and merges the answers;
+- a GET query longer than a few thousand characters is refused (HTTP 414), so long lists
+  (dates) are left out of the axis queries.
 
 ## Climate DT keys
 
@@ -106,7 +113,7 @@ Dates: whatever the catalogue lists (`destine.py options extremes-dt --axis date
  "date": "20261010", "time": "0000", "param": "167", "levtype": "sfc", "step": "0", "type": "fc"}
 ```
 
-On-Demand Extremes DT (the catalogue's `/api/v2` lists it; `destine.py request` and `options`
+On-Demand Extremes DT (the catalogue does not serve it; `destine.py request` and `options`
 take `climate-dt` and `extremes-dt` only): `dataset: on-demand-extremes-dt`,
 `expver: 0099`, `georef: <geohash>`.
 
@@ -132,8 +139,8 @@ At most 2 concurrent downloads per user; about 50 requests per second.
 
 ## Discovery
 
-- Catalogue browser: https://catalogue.lumi.apps.dte.destination-earth.eu/
+- Catalogue (browser UI): https://catalogue.lumi.apps.dte.destination-earth.eu/
 - Climate DT data catalogue: https://platform.destine.eu/docs/climate-dt-user-guide/doc/data/data_catalogue.html
-- STAC browsers: https://catalogue.lumi.apps.dte.destination-earth.eu/ and https://catalogue.mn5.apps.dte.destination-earth.eu/
-- Hosted notebooks with Polytope pre-configured: https://code.insula.destine.eu
+- MN5 catalogue (older layout, MN5 data only): https://catalogue.mn5.apps.dte.destination-earth.eu/
+- Hosted notebooks with Polytope pre-configured (Insula Code): https://platform.destine.eu/services/service/insula-code/
 - Support: https://platform.destine.eu/contact/

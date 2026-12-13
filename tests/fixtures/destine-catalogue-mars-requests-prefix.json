@@ -10,12 +10,35 @@
    "projections"
   ]
  },
- "count": 1,
  "requests": [
   {
    "activity": "projections",
    "class": "d1",
    "dataset": "climate-dt"
+  }
+ ],
+ "locations": [
+  {
+   "name": "lumi",
+   "url": "https://polytope.lumi.apps.dte.destination-earth.eu/api/v2/",
+   "requests": [
+    {
+     "activity": "projections",
+     "class": "d1",
+     "dataset": "climate-dt"
+    }
+   ]
+  },
+  {
+   "name": "mn5",
+   "url": "https://polytope.mn5.apps.dte.destination-earth.eu/api/v2/",
+   "requests": [
+    {
+     "activity": "projections",
+     "class": "d1",
+     "dataset": "climate-dt"
+    }
+   ]
   }
  ]
 }

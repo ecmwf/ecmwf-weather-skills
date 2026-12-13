@@ -46,6 +46,25 @@
    "7"
   ]
  },
+ "requests": [
+  {
+   "activity": "projections",
+   "class": "d1",
+   "dataset": "climate-dt",
+   "experiment": "ssp3-7.0",
+   "expver": "0001",
+   "generation": "2",
+   "levtype": "sfc",
+   "model": "ifs-fesom",
+   "month": "7",
+   "param": "228004",
+   "realization": "1",
+   "resolution": "standard",
+   "stream": "clmn",
+   "type": "fc",
+   "year": "2040"
+  }
+ ],
  "locations": [
   {
    "name": "lumi",

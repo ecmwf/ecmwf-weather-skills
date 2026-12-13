@@ -248,9 +248,12 @@ def preflight(req: dict, token: str, fetch=_get_json, address: str | None = None
 # --- the DestinE data catalogue (public metadata, no token) -----------------------------------
 
 # ECMWF's catalogue of what the DestinE data bridges hold (Omnicat, built on ecmwf/qubed; its
-# index is rebuilt from the bridges every few minutes). Only its read-only endpoints are used.
-# The production deployment: it lists every bridge (LUMI, MN5, Leonardo) and is current. A test
-# deployment (catalogue-test.lumi…) holds a smaller, older subset; DESTINE_CATALOGUE_URL selects it.
+# index is rebuilt from the bridges every few minutes). Only its read-only endpoints are used:
+# /ai-catalogue/config, and per dataset /ai-catalogue/dataset/<id>/stac (axis values) and
+# /ai-catalogue/dataset/<id>/mars-requests (the minimal requests, per data location). The
+# production deployment answers all three without a token; the test deployment
+# (catalogue-test.lumi…) runs the same build. The MN5 host still runs an older layout with MN5 data
+# only and is not used. DESTINE_CATALOGUE_URL selects another host.
 CATALOGUE_URL = "https://catalogue.lumi.apps.dte.destination-earth.eu"
 CATALOGUE_ENV = "DESTINE_CATALOGUE_URL"
 # Answers take well under a second; the configuration (labels of every MARS value) is ~0.8 MB.
@@ -271,11 +274,13 @@ MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", 
 
 class CatalogueUnavailable(Exception):
     """The catalogue could not be reached, or answered something unusable. `status` is the
-    HTTP status when the service answered with an error."""
+    HTTP status when the service answered with an error, `detail` what its error body says
+    ("Not Found", "Unknown dataset"; "null" for a JSON null; "" when there is none)."""
 
-    def __init__(self, message: str, status: int | None = None):
+    def __init__(self, message: str, status: int | None = None, detail: str = ""):
         super().__init__(message)
         self.status = status
+        self.detail = detail
 
 
 class CatalogueNotOffered(CatalogueUnavailable):
@@ -283,17 +288,37 @@ class CatalogueNotOffered(CatalogueUnavailable):
     address, not an outage."""
 
 
+class CatalogueApiChanged(CatalogueUnavailable):
+    """The host offers /ai-catalogue/config but a data route destine.py reads is gone (404): the
+    catalogue's API changed, which is no outage and no wrong address."""
+
+
+class CatalogueUnknownDataset(CatalogueApiChanged):
+    """The catalogue serves its routes but not this dataset."""
+
+    def __init__(self, dataset: str, message: str):
+        super().__init__(message, 404, "Unknown dataset")
+        self.dataset = dataset
+
+
+def _address_source(base: str) -> str:
+    return (
+        f"{base} ("
+        + (f"from {CATALOGUE_ENV}" if os.environ.get(CATALOGUE_ENV) else "the default")
+        + ")"
+    )
+
+
 def wrong_catalogue_barrier(base: str, error: str) -> dict:
     """The BLOCKED report for a catalogue address that is not a catalogue API host."""
     return {
         "blocked": f"the host {base} does not offer the catalogue API",
-        "why": f"{error}. destine.py reads /ai-catalogue/config, /catalogue/locations, "
-        "/catalogue/mars-requests and /api/v2/axes/; this host answers but lacks the first "
-        "(some catalogue deployments serve only the Qube API).",
+        "why": f"{error}. destine.py reads /ai-catalogue/config, then "
+        "/ai-catalogue/dataset/<dataset>/stac and /ai-catalogue/dataset/<dataset>/mars-requests; "
+        "this host answers but lacks the first (some catalogue deployments still serve an "
+        "older layout only).",
         "user_steps": [
-            f"1. The address used is {base} ("
-            + (f"from {CATALOGUE_ENV}" if os.environ.get(CATALOGUE_ENV) else "the default")
-            + ").",
+            f"1. The address used is {_address_source(base)}.",
             f"2. Unset {CATALOGUE_ENV} to use the default, {CATALOGUE_URL}, or set it to a "
             "DestinE catalogue host that serves /ai-catalogue/config.",
             "3. Run the command again.",
@@ -304,8 +329,64 @@ def wrong_catalogue_barrier(base: str, error: str) -> dict:
     }
 
 
+def changed_catalogue_barrier(base: str, error: CatalogueApiChanged) -> dict:
+    """The BLOCKED report for a catalogue that answers but no longer serves a route destine.py
+    reads, or does not know the dataset."""
+    if isinstance(error, CatalogueUnknownDataset):
+        what = f"the catalogue does not know the dataset {error.dataset!r}"
+        why = (
+            f"{error}. The catalogue at {base} serves its API but answered 404 Unknown dataset: "
+            "the dataset was renamed or removed there."
+        )
+        check = (
+            f"1. The dataset must be climate-dt or extremes-dt (the catalogue's dataset ids); "
+            f"the address used is {_address_source(base)}."
+        )
+    else:
+        what = "the catalogue API changed"
+        why = (
+            f"{error}. The catalogue at {base} answers /ai-catalogue/config but no longer "
+            "serves /ai-catalogue/dataset/<dataset>/stac or "
+            "/ai-catalogue/dataset/<dataset>/mars-requests, which destine.py reads."
+        )
+        check = f"1. The address used is {_address_source(base)}."
+    return {
+        "blocked": what,
+        "why": why,
+        "user_steps": [
+            check,
+            "2. This is a change in the catalogue, not a network problem and not your account: "
+            "waiting or retrying does not help.",
+            "3. Update the ecmwf-weather plugin to its newest version, which follows the "
+            "catalogue's API. If it is the newest, report the change through the "
+            "ecmwf-weather-feedback skill, or to DestinE support "
+            "(https://platform.destine.eu/contact/).",
+            "4. Until then `request` still lints offline (its output is NOT validated), and "
+            f"{CATALOGUE_ENV} can point at another DestinE catalogue host that serves the API.",
+        ],
+        "agent": "This is a changed API, not an outage: do not retry, do not call it a network "
+        "problem and do not quote the ECMWF status. Give these steps and offer to draft the "
+        "feedback report (offer only; the user decides). Never fall back to another provider's "
+        "data.",
+    }
+
+
 def catalogue_url(env=os.environ) -> str:
     return (env.get(CATALOGUE_ENV) or CATALOGUE_URL).rstrip("/")
+
+
+def _error_detail(e: urllib.error.HTTPError) -> str:
+    """What a catalogue error answer says: the `detail` of a JSON object ({"detail":"Not
+    Found"}), "null" for a JSON null body (the STAC route's answer for an unknown dataset),
+    "" for anything else (a web server's HTML page, no body)."""
+    try:
+        body = json.loads(e.read())
+    except (OSError, ValueError, http.client.HTTPException):
+        return ""
+    if body is None:
+        return "null"
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return detail if isinstance(detail, str) else ""
 
 
 def _catalogue_fetch(url: str, body: dict | None = None):
@@ -321,7 +402,9 @@ def _catalogue_fetch(url: str, body: dict | None = None):
         with urllib.request.urlopen(req, timeout=CATALOGUE_TIMEOUT_S) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
-        raise CatalogueUnavailable(f"HTTP {e.code} from {url.split('?')[0]}", e.code) from None
+        raise CatalogueUnavailable(
+            f"HTTP {e.code} from {url.split('?')[0]}", e.code, _error_detail(e)
+        ) from None
     except urllib.error.URLError as e:
         raise CatalogueUnavailable(f"{type(e).__name__}: {e.reason}") from None
     except (OSError, ValueError, http.client.HTTPException) as e:  # timeout, reset, not JSON
@@ -345,18 +428,8 @@ def _key(v) -> object:
 
 
 def _axis_values(axis: str, v) -> list[str]:
-    """An axis's values as strings. The catalogue encodes an axis stored with mixed types as a
-    JSON string {"ints": [...], "strings": [...]} (Climate DT hours 0000-0900 are strings,
-    1000-2300 integers)."""
-    if isinstance(v, str):
-        try:
-            d = json.loads(v)
-        except ValueError:
-            return [v]
-        if isinstance(d, dict):
-            both = [*d.get("ints", []), *d.get("strings", [])]
-            return sorted({_text(axis, x) for x in both}, key=_order_key)
-        return [v]
+    """An axis's values as strings. An axis stored with mixed types is one mixed list (Climate DT
+    hours: the strings 0000-0900, then the integers 1000-2300)."""
     if isinstance(v, list):
         return [_text(axis, x) for x in v]
     return [_text(axis, v)]
@@ -385,20 +458,41 @@ def _date_runs(values: list[str]) -> list[str] | None:
 
 
 class Catalogue:
-    """The read-only catalogue endpoints `request` and `options` use. Selections map each MARS
-    key to a list of values (strings).
+    """The read-only catalogue endpoints `request` and `options` use, for one dataset
+    (`climate-dt`, `extremes-dt`). Selections map each MARS key to a list of values (strings).
 
-    The catalogue matches the `date` axis either as plain values (`20261024`, `A/B`) or only as
-    `to` ranges (`20261024/to/20261024`), and it has switched between the two; dates are sent
-    as ranges, and as plain values when ranges match nothing and plain values do. The form that
+    The catalogue matches the `date` axis as plain values (`20261024`, `A/B`) and as `to` ranges
+    (`20261024/to/20261024`); earlier deployments matched only one of the two. Dates are sent as
+    ranges, and as plain values when ranges match nothing and plain values do. The form that
     worked is kept, so every later call makes one request."""
 
-    def __init__(self, base: str | None = None, fetch=None):
+    def __init__(self, dataset: str, base: str | None = None, fetch=None):
+        self.dataset = dataset
         self.base = (base or catalogue_url()).rstrip("/")
         self._fetch = fetch or _catalogue_fetch
         self._config: dict | None = None
         self._labels: dict = {}
+        self._answers: dict[str, dict] = {}  # mars-requests answers by selection
         self._date_form: str | None = None  # "ranges" or "plain", once an answer showed which
+
+    def _data(self, route: str, query: str = "", body: dict | None = None):
+        """GET (or POST `body` to) a route of this dataset. A 404 here, where the configuration
+        was served, means the catalogue dropped the route or the dataset."""
+        url = (
+            f"{self.base}/ai-catalogue/dataset/{urllib.parse.quote(self.dataset, safe='')}/{route}"
+        )
+        url += f"?{query}" if query else ""
+        try:
+            return self._fetch(url) if body is None else self._fetch(url, body)
+        except CatalogueUnavailable as e:
+            if e.status != 404:
+                raise
+            if e.detail in ("Unknown dataset", "null"):
+                raise CatalogueUnknownDataset(
+                    self.dataset,
+                    f"the catalogue does not know the dataset {self.dataset!r} ({e})",
+                ) from None
+            raise CatalogueApiChanged(f"{e}: the route is gone", 404, e.detail) from None
 
     def _dated(self, selection: dict, ask, empty, sent=lambda sel: True):
         """`ask(selection)` with the dates in the form the catalogue matches. `empty(answer)`
@@ -459,11 +553,11 @@ class Catalogue:
         axes of the matched data are ignored by the catalogue."""
 
         def ask(sel: dict):
-            q = _query(sel)
-            d = self._fetch(f"{self.base}/api/v2/axes/" + (f"?{q}" if q else ""))
-            if not isinstance(d, dict):
-                raise CatalogueUnavailable("unexpected answer from /api/v2/axes/")
-            return d
+            d = self._data("stac", _query(sel))
+            summaries = d.get("summaries") if isinstance(d, dict) else None
+            if not isinstance(summaries, dict):
+                raise CatalogueUnavailable("unexpected answer from the catalogue's stac route")
+            return summaries
 
         def sent(sel: dict) -> bool:
             return "date" in urllib.parse.parse_qs(_query(sel))
@@ -471,15 +565,29 @@ class Catalogue:
         d = self._dated(selection, ask, lambda answer: not answer, sent)
         return {str(k): _axis_values(str(k), v) for k, v in d.items()}
 
+    def _mars_requests(self, selection: dict) -> dict:
+        """The catalogue's answer for a selection: {"selection", "requests", "locations"}. One
+        POST gives both what `locations` and `count` report, so it is asked once."""
+        key = json.dumps(selection, sort_keys=True)
+        if key not in self._answers:
+            d = self._data("mars-requests", body=selection)
+            if not (
+                isinstance(d, dict)
+                and isinstance(d.get("requests"), list)
+                and isinstance(d.get("locations"), list)
+            ):
+                raise CatalogueUnavailable(
+                    "unexpected answer from the catalogue's mars-requests route"
+                )
+            self._answers[key] = d
+        return self._answers[key]
+
     def locations(self, selection: dict) -> list[dict]:
         """The minimal MARS requests for a selection, per data location:
         [{"name", "url", "requests"}]; [] when nothing matches."""
 
         def ask(sel: dict) -> list[dict]:
-            d = self._fetch(f"{self.base}/catalogue/locations", sel)
-            locs = d.get("locations") if isinstance(d, dict) else None
-            if not isinstance(locs, list):
-                raise CatalogueUnavailable("unexpected answer from /catalogue/locations")
+            locs = self._mars_requests(sel)["locations"]
             return [x for x in locs if isinstance(x, dict) and x.get("requests")]
 
         return self._dated(selection, ask, lambda answer: not answer)
@@ -488,10 +596,7 @@ class Catalogue:
         """How many MARS requests a (possibly partial) selection matches; 0: no data."""
 
         def ask(sel: dict) -> int:
-            d = self._fetch(f"{self.base}/catalogue/mars-requests", sel)
-            if not isinstance(d, dict):
-                raise CatalogueUnavailable("unexpected answer from /catalogue/mars-requests")
-            return len(d.get("requests") or [])
+            return len(self._mars_requests(sel)["requests"])
 
         return self._dated(selection, ask, lambda answer: answer == 0)
 
@@ -702,20 +807,27 @@ def lint(req: dict) -> list[str]:
 
 # The attribution the terms for DestinE users granted upgraded access (v2.1, section 3.4)
 # prescribe, verbatim; bracketed parts are filled in by the user.
-ATTRIBUTION = (
+ATTRIBUTION_TEMPLATE = (
     "This service/application/tool/data is created [based on data of the European Union] "
     "and/or [using Destination Earth Platform] (but has been modified by [User's name])."
+)
+# Every dataset this script handles is Digital Twin data of the European Union, fetched through
+# the Destination Earth Platform, so both bracketed parts apply.
+ATTRIBUTION = (
+    "This service/application/tool/data is created based on data of the European Union "
+    "and using Destination Earth Platform."
 )
 
 
 def attribution(dataset: str) -> dict:
     a = {
         "text": ATTRIBUTION,
-        "how": "Keep the bracketed parts that apply (without brackets) and add '(but has been "
-        "modified by <your name>)' whenever the data were changed — aggregation, "
-        "transformation, interpolation or integration with other data are changes. Show it "
-        "prominently with the product; never present derived products as original DestinE "
-        "data.",
+        "template": ATTRIBUTION_TEMPLATE,
+        "how": "Use `text` as it is, with no brackets: both parts apply to Digital Twin data "
+        "fetched through the platform. When the data were changed — aggregation, "
+        "transformation, interpolation or integration with other data are changes — add ' (but "
+        "has been modified by <your name>)' before the final full stop. Show it prominently "
+        "with the product; never present derived products as original DestinE data.",
         "note": "Upgraded access is personal and strictly for official use within your "
         "activities (terms 2.1, 2.2). DestinE Data may not be reproduced, distributed or "
         "forwarded to third parties without the European Commission's prior written consent "
@@ -1118,6 +1230,19 @@ def request_document(req: dict, cat: Catalogue) -> dict:
                 "unset it."
             )
             return res
+        if isinstance(e, CatalogueApiChanged):
+            what = (
+                str(e)
+                if isinstance(e, CatalogueUnknownDataset)
+                else f"the catalogue API changed ({e})"
+            )
+            res["warnings"].append(
+                f"NOT validated: {what}. The request passed the offline checks only — its "
+                "values, codes and server are unverified. This is a change in the catalogue at "
+                f"{cat.base}, not an outage: update the ecmwf-weather plugin, or report it "
+                "through the ecmwf-weather-feedback skill."
+            )
+            return res
         status = ecmwf_status.outage_report("destine-catalogue")["summary"]
         res["warnings"].append(
             f"NOT validated: the DestinE catalogue ({cat.base}) could not be reached ({e}). The "
@@ -1316,8 +1441,9 @@ def _print_request(res: dict, as_json: bool) -> int:
         print(f"{where}address: {e['address']}  collection: {COLLECTION}{unverified}")
         print(json.dumps(e["request"], indent=2))
     a = res["attribution"]
-    print(f"attribution (DestinE terms of use, section 3.4, verbatim): {a['text']}")
+    print(f"attribution (DestinE terms of use, section 3.4): {a['text']}")
     print(f"  {a['how']}")
+    print(f"  terms template (verbatim, for reference): {a['template']}")
     print(f"terms: {a['note']}")
     if a["citation"]:
         print(f"cite: {a['citation']}")
@@ -1436,9 +1562,12 @@ def main(argv=None) -> int:
         if a.frequency and "stream" not in filters:
             filters["stream"] = STREAMS[a.frequency]
         try:
-            res = options_document(a.dataset, a.axis, filters, Catalogue())
+            cat = Catalogue(a.dataset)
+            res = options_document(a.dataset, a.axis, filters, cat)
         except CatalogueNotOffered as e:
-            return blocked(wrong_catalogue_barrier(Catalogue().base, str(e)), a.json)
+            return blocked(wrong_catalogue_barrier(cat.base, str(e)), a.json)
+        except CatalogueApiChanged as e:
+            return blocked(changed_catalogue_barrier(cat.base, e), a.json)
         except CatalogueUnavailable as e:
             return blocked(ecmwf_status.network_barrier("destine-catalogue", str(e)), a.json, 2)
         except ValueError as e:
@@ -1469,7 +1598,7 @@ def _request(a) -> int:
         res = {"validated": False, "request": None, "requests": [], "notes": [], "warnings": []}
         res.update(errors=[_error(str(e))], attribution=attribution(a.dataset))
         return _print_request(res, a.json)
-    return _print_request(request_document(req, Catalogue()), a.json)
+    return _print_request(request_document(req, Catalogue(str(req.get("dataset")))), a.json)
 
 
 def _retrieve(a) -> int:

@@ -52,16 +52,16 @@ def test_every_service_maps_to_a_status_source():
         "ecds",
         "destine",
         "destine-catalogue",
-        "era5-edr",
         "mcp",
     ):
         assert svc in st.SERVICES
+    assert "era5-edr" not in st.SERVICES and "era5-edr" not in st.DESTINE_HOSTED
 
 
 def test_services_without_a_feed_point_at_the_destine_news():
-    # The catalogue and the ERA5 EDR run on Destination Earth infrastructure, which publishes
-    # no status feed.
-    for svc in ("destine", "destine-catalogue", "era5-edr"):
+    # The Polytope DestinE servers and the catalogue run on Destination Earth infrastructure,
+    # which publishes no status feed.
+    for svc in ("destine", "destine-catalogue"):
         r = st.outage_report(svc, fetch=routes(), now=0)
         assert st.DESTINE_NEWS in r["summary"], svc
 
