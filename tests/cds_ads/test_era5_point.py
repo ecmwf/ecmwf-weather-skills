@@ -11,6 +11,7 @@ every URL the script opens; the CDS part of the live test needs a key and uv.
 """
 
 import json
+import re
 import subprocess
 import sys
 import urllib.error
@@ -196,7 +197,9 @@ def test_only_the_cds_serves_the_time_series(capsys, offline_cds, opened, store)
         cds.main([*ARGS, "--store", store])
     assert e.value.code == 2
     err = capsys.readouterr().err
-    assert "--store" in err and "invalid choice" in err and "'cds'" in err
+    # argparse quotes the choices on some Python versions and not on others.
+    assert "--store" in err and "invalid choice" in err
+    assert re.search(r"choose from '?cds'?\)", err)
     assert opened == [] and offline_cds == []
 
 
