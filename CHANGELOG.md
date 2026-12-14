@@ -11,6 +11,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-14
+
 GitHub Actions run again for this repository, after having been paused for a security review.
 The four workflows now only read the repository.
 
@@ -910,7 +912,8 @@ Fixes from the first Claude Code evaluation (Haiku, Sonnet, Opus).
 - Generated Open Data field catalogue is ordered deterministically and built from the latest
   complete run, so weekly regeneration only changes when the catalogue does.
 
-[Unreleased]: https://github.com/ecmwf/ecmwf-weather-skills/compare/0.9.0...HEAD
+[Unreleased]: https://github.com/ecmwf/ecmwf-weather-skills/compare/0.10.0...HEAD
+[0.10.0]: https://github.com/ecmwf/ecmwf-weather-skills/compare/0.9.0...0.10.0
 [0.9.0]: https://github.com/ecmwf/ecmwf-weather-skills/compare/0.8.2...0.9.0
 [0.8.2]: https://github.com/ecmwf/ecmwf-weather-skills/compare/0.8.1...0.8.2
 [0.8.1]: https://github.com/ecmwf/ecmwf-weather-skills/compare/0.8.0...0.8.1
