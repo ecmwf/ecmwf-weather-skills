@@ -375,6 +375,25 @@ def _ekplot_commands(tmp_path):
 
 
 @pytest.fixture
+def offline_maps(monkeypatch, tmp_path):
+    """Maps drawn in-process need no network on a machine without cartopy's Natural Earth cache.
+
+    Cartopy fetches the coastline and border shapefiles on first use, and an offline test must
+    not. The data folders point at empty folders, so any download that is still attempted fails
+    the test, and the map layers that load that data are replaced by no-ops: these tests are
+    about the figure file, not about what is drawn on the map."""
+    import cartopy
+    import earthkit.plots as ekp
+
+    empty = tmp_path / "cartopy-data"
+    empty.mkdir()
+    monkeypatch.setitem(cartopy.config, "data_dir", str(empty))
+    monkeypatch.setitem(cartopy.config, "pre_existing_data_dir", str(empty))
+    for layer in ("coastlines", "borders", "land", "ocean", "administrative_areas", "countries"):
+        monkeypatch.setattr(ekp.Map, layer, lambda self, *args, **kwargs: None)
+
+
+@pytest.fixture
 def figure_save_writes_nothing(monkeypatch):
     """earthkit-plots' Figure.save returns without writing a file."""
     import earthkit.plots as ekp
@@ -390,7 +409,7 @@ def figure_save_writes_nothing(monkeypatch):
 @pytest.mark.earthkit
 @pytest.mark.parametrize("command", ["map", "ens-stats", "ens-stats-panel", "meteogram", "indices"])
 def test_every_command_fails_when_the_figure_is_not_written(
-    command, tmp_path, capsys, figure_save_writes_nothing
+    command, tmp_path, capsys, offline_maps, figure_save_writes_nothing
 ):
     m = load_script("ecmwf-earthkit", "ekplot")
     argv = _ekplot_commands(tmp_path)[command]
@@ -403,7 +422,9 @@ def test_every_command_fails_when_the_figure_is_not_written(
 
 @pytest.mark.earthkit
 @pytest.mark.parametrize("command", ["map", "ens-stats", "ens-stats-panel", "meteogram", "indices"])
-def test_output_without_a_suffix_is_saved_as_png_and_reported(command, tmp_path, capsys):
+def test_output_without_a_suffix_is_saved_as_png_and_reported(
+    command, tmp_path, capsys, offline_maps
+):
     import matplotlib.pyplot as plt
 
     m = load_script("ecmwf-earthkit", "ekplot")
