@@ -48,6 +48,17 @@ def test_every_recipe_block_declares_its_dependencies():
             assert code.startswith("# /// script\n") and "# dependencies = [" in code, code[:80]
 
 
+def test_open_data_recipes_name_one_of_ecmwfs_mirrors():
+    """data.ecmwf.int may refuse access (HTTP 401); the earthkit-data source has no fallback of
+    its own, so an Open Data recipe asks a mirror (ECMWF's Google or AWS bucket) itself."""
+    blocks = [
+        code for path in REFERENCES for _, code in _sections(path) if "ecmwf-open-data" in code
+    ]
+    assert blocks
+    for code in blocks:
+        assert re.search(r'source="(google|aws)"', code), code[:200]
+
+
 @pytest.mark.earthkit
 @pytest.mark.parametrize("code", _blocks())
 def test_recipe_runs(code, tmp_path):

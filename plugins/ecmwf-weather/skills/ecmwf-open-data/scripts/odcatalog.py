@@ -46,6 +46,14 @@ ROOTS = {
     "aws": "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
     "google": "https://storage.googleapis.com/ecmwf-open-data",
 }
+# `--source auto` (the default) asks data.ecmwf.int first; when it refuses access or has no run it
+# uses ECMWF's own Open Data buckets. Google comes before AWS because AWS may answer 503 Slow Down.
+AUTO = "auto"
+SOURCE_ORDER = ("ecmwf", "google", "aws")
+SOURCE_CHOICES = [AUTO, *ROOTS]
+# data.ecmwf.int answers these to a client it refuses; on the mirrors (S3 included) a 403 only
+# means "no such file", so it is never a refusal there.
+REFUSED_STATUS = (401, 403)
 # First date whose IFS 06/18z runs are published as oper/wave. The AWS archive holds scda/scwv up
 # to 2026-05-11 18z and oper/wave from 2026-05-12 00z (ECMWF's notice names IFS Cycle 50r1 of
 # 13 May 2026, a day later than the first run in the new stream).
@@ -235,12 +243,19 @@ def _request(
     )
 
 
-def http_exists(url: str) -> bool:
+def http_status(url: str) -> int | None:
+    """HTTP status of a HEAD request; None when the server cannot be reached."""
     try:
         with _request(url, method="HEAD") as r:
-            return r.status == 200
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
-        return False
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except (urllib.error.URLError, TimeoutError, ConnectionError):
+        return None
+
+
+def http_exists(url: str) -> bool:
+    return http_status(url) == 200
 
 
 def fetch_text(url: str) -> str:
@@ -265,8 +280,8 @@ def fetch_range(url: str, start: int, end: int, retries: int = RANGE_RETRIES) ->
                 if r.status != 206:
                     raise RuntimeError(f"server ignored Range request for {url}")
                 return r.read()
-        except (urllib.error.URLError, TimeoutError):
-            if attempt == retries - 1:
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt == retries - 1 or refusal(e):  # a refusal does not clear by waiting
                 raise
             time.sleep(2 * (attempt + 1))
     raise RuntimeError("unreachable")
@@ -364,29 +379,149 @@ def _network_error(e: BaseException) -> bool:
     return isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError))
 
 
-def no_run_barrier(source: str, exists=None) -> dict:
-    """No run found: an unreachable server gets a network report with ECMWF's status."""
-    exists = exists or http_exists
-    if not exists(ROOTS[source] + ("/" if source == "ecmwf" else "")):
+def no_run_barrier(source: str, reachable=None, tried: str | None = None) -> dict:
+    """No run found: when no server answers, a network report with ECMWF's status.
+
+    `source` may be "auto"; `reachable` tells whether a root URL answers at all (any HTTP
+    status); `tried` says what each source answered."""
+    reachable = reachable or (lambda url: http_status(url) is not None)
+    names = SOURCE_ORDER if source == AUTO else (source,)
+    if not any(reachable(ROOTS[n] + ("/" if n == "ecmwf" else "")) for n in names):
         import ecmwf_status  # sibling script
 
-        return ecmwf_status.network_barrier("open-data", f"{ROOTS[source]} is unreachable")
-    return _no_run_barrier(source)
+        where = ", ".join(ROOTS[n] for n in names)
+        return ecmwf_status.network_barrier("open-data", f"{where} is unreachable")
+    return _no_run_barrier(source, tried)
 
 
-def _no_run_barrier(source: str) -> dict:
+def _no_run_barrier(source: str, tried: str | None = None) -> dict:
+    if source == AUTO:
+        return {
+            "blocked": "no published ECMWF Open Data run found on any source",
+            "why": "data.ecmwf.int, the Google mirror and the AWS mirror were all asked"
+            + (f" ({tried})." if tried else "."),
+            "user_steps": [
+                "1. Check the network can reach the mirrors, https://storage.googleapis.com/"
+                "ecmwf-open-data/ and https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/ "
+                "(proxies and firewalls often block them).",
+                "2. A run appears ~6-8 h after its base time: for an older run pass --date "
+                "and --time.",
+                "3. Service status and announcements: https://status.ecmwf.int",
+            ],
+            "agent": "Retry once; if all fail, report the steps above instead of using "
+            "another provider's data.",
+        }
     return {
         "blocked": f"no published ECMWF Open Data run found on '{source}'",
         "why": "the server or the network is unavailable, or publication is delayed.",
         "user_steps": [
             "1. Check the network can reach https://data.ecmwf.int/forecasts/ "
             "(proxies and firewalls often block it).",
-            "2. Retry with a mirror: --source aws or --source google.",
+            "2. Retry with a mirror: --source aws or --source google (or --source auto).",
             "3. Service status and announcements: https://status.ecmwf.int",
         ],
-        "agent": "Retry once with --source aws (then google); if all fail, report the "
+        "agent": "Retry once with --source auto; if all fail, report the "
         "steps above instead of using another provider's data.",
     }
+
+
+class AccessRefused(Exception):
+    """data.ecmwf.int answered 401/403 to a request that named it explicitly."""
+
+    def __init__(self, source: str, status: int):
+        super().__init__(f"{source}: HTTP {status}")
+        self.source, self.status = source, status
+
+
+def refused_barrier(status: int) -> dict:
+    """BLOCKED report for a refusal by data.ecmwf.int (AGENTS.md "When access is blocked")."""
+    return {
+        "blocked": f"data.ecmwf.int refused access to ECMWF Open Data (HTTP {status})",
+        "why": "ECMWF's own server restricts access to a client it does not accept. The same "
+        "Open Data files are published, unchanged, in ECMWF's Google and AWS buckets, which "
+        "need no account.",
+        "user_steps": [
+            "1. Re-run with --source auto (the default: it uses data.ecmwf.int when it "
+            "answers, else the Google bucket, then the AWS bucket), or with --source google "
+            "or --source aws to choose a mirror.",
+            "2. No account, key or password is needed for Open Data; do not enter any.",
+            "3. Announcements about the restriction: https://status.ecmwf.int",
+        ],
+        "agent": "Re-run with --source auto (or --source google, then aws) now. Never ask the "
+        "user for credentials and never use another provider's data.",
+    }
+
+
+def error_status(e: BaseException) -> int | None:
+    """HTTP status of an error from either HTTP client, else None.
+
+    urllib raises HTTPError (`.code`); earthkit-data's downloads raise requests.HTTPError
+    (`.response.status_code`). requests is never imported here: this reads the attribute, so the
+    scripts import without earthkit."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code
+    code = getattr(getattr(e, "response", None), "status_code", None)
+    return code if isinstance(code, int) else None
+
+
+def _error_url(e: BaseException) -> str | None:
+    if isinstance(e, urllib.error.HTTPError):
+        return str(e.url)
+    url = getattr(getattr(e, "response", None), "url", None)
+    return str(url) if url else None
+
+
+def refusal(e: BaseException, served_by: str | None = None) -> AccessRefused | None:
+    """The AccessRefused behind an HTTP 401/403 error answered by data.ecmwf.int, else None.
+
+    The error names its URL; when it does not, `served_by` (the source the request went to)
+    decides."""
+    code = error_status(e)
+    if code not in REFUSED_STATUS:
+        return None
+    url = _error_url(e)
+    if url.startswith(ROOTS["ecmwf"]) if url else served_by == "ecmwf":
+        return AccessRefused("ecmwf", code)
+    return None
+
+
+def _problem(source: str, kind: str, code: int | None) -> str:
+    name = "data.ecmwf.int" if source == "ecmwf" else source
+    if kind == "refused":
+        return f"{name} refused access: HTTP {code}"
+    if kind == "unreachable":
+        return f"{name} is unreachable"
+    return f"no run found on {name}" if source == "ecmwf" else f"{name}: no run found"
+
+
+def find_run(
+    model: str = "ifs",
+    stream: str = "oper",
+    now: datetime | None = None,
+    step: int | None = None,
+    status=http_status,
+    source: str = "ecmwf",
+    max_back_hours: int = MAX_BACK_HOURS,
+    type_: str | None = None,
+) -> tuple[datetime | None, str | None, int | None]:
+    """Latest run of one source: (run, None, None), or (None, why, HTTP status).
+
+    why is "refused" (data.ecmwf.int answered 401/403: asking on is pointless), "unreachable"
+    (a request got no answer: the next ones would each wait for a timeout too) or "no-run"."""
+    now = now or datetime.now(UTC)
+    t = now.replace(minute=0, second=0, microsecond=0, hour=now.hour - now.hour % 6)
+    stop = now - timedelta(hours=max_back_hours)
+    while t >= stop:
+        s = step if step is not None else steps_for(model, stream, t.hour, t.date())[-1]
+        code = status(file_url(t, model, stream, s, type_, source=source, ext="index"))
+        if code == 200:
+            return t, None, None
+        if source == "ecmwf" and code in REFUSED_STATUS:
+            return None, "refused", code
+        if code is None:
+            return None, "unreachable", None
+        t -= timedelta(hours=6)
+    return None, "no-run", None
 
 
 def latest_run(
@@ -399,15 +534,70 @@ def latest_run(
     max_back_hours: int = MAX_BACK_HOURS,
 ) -> datetime | None:
     """Most recent run whose `step` (default: final step, i.e. complete run) is published."""
-    now = now or datetime.now(UTC)
-    t = now.replace(minute=0, second=0, microsecond=0, hour=now.hour - now.hour % 6)
-    stop = now - timedelta(hours=max_back_hours)
-    while t >= stop:
-        s = step if step is not None else steps_for(model, stream, t.hour, t.date())[-1]
-        if exists(file_url(t, model, stream, s, source=source, ext="index")):
-            return t
-        t -= timedelta(hours=6)
-    return None
+    return find_run(
+        model, stream, now, step, lambda url: 200 if exists(url) else 404, source, max_back_hours
+    )[0]
+
+
+class Resolved:
+    """Where a run was found: `source` (None when no source has it), the `run`, and `reason`,
+    which says why the first choice was not used (None when it was)."""
+
+    def __init__(self, source: str | None, run: datetime | None, reason: str | None = None):
+        self.source, self.run, self.reason = source, run, reason
+
+
+def resolve_source(
+    source: str,
+    model: str = "ifs",
+    stream: str = "oper",
+    step: int | list[int] | tuple[int, ...] | None = None,
+    run: datetime | None = None,
+    now: datetime | None = None,
+    status=http_status,
+    max_back_hours: int = MAX_BACK_HOURS,
+    skip: dict[str, str] | None = None,
+    type_: str | None = None,
+) -> Resolved:
+    """Pick the source that serves the run, per source (mirrors may lag).
+
+    source "auto": data.ecmwf.int, else Google, else AWS. A named source is used as it is,
+    except that a refusal by data.ecmwf.int raises AccessRefused. With a named source and a
+    given `run` nothing is asked: the run is taken as it is. Without `run`, `step` is the one
+    the latest run must have; with `run`, `step` lists the steps (default 0) that the source
+    must hold. `skip` maps a source to the note on why it is not asked (a refusal met while
+    retrieving). `stream` and `type_` (default: the stream's) name the file the source must hold."""
+    if run is not None and source != AUTO:
+        return Resolved(source, run)
+    skip = skip or {}
+    probe_steps = [step] if isinstance(step, int) else list(step or [0])
+    notes: list[str] = []
+    for src in SOURCE_ORDER if source == AUTO else (source,):
+        if src in skip:
+            notes.append(skip[src])
+            continue
+        if run is None:
+            found, kind, code = find_run(
+                model, stream, now, step, status, src, max_back_hours, type_
+            )
+        else:  # a run named by the user: the first source that holds the steps asked for
+            found, kind = run, "no-run"
+            for s in probe_steps:
+                code = status(file_url(run, model, stream, s, type_, source=src, ext="index"))
+                if code == 200:
+                    continue
+                found = None
+                if code is None:
+                    kind = "unreachable"
+                elif src == "ecmwf" and code in REFUSED_STATUS:
+                    kind = "refused"
+                break  # a source that cannot serve one step is no use
+        if found is not None:
+            return Resolved(src, found, "; ".join(notes) or None)
+        if kind == "refused" and source != AUTO:
+            raise AccessRefused(src, code)
+        notes.append(_problem(src, kind, code))
+    return Resolved(None, None, "; ".join(notes))
 
 
 # --- freshness & attribution ------------------------------------------------------------------
@@ -467,7 +657,13 @@ def _parse_steps(spec: str, available: list[int]) -> list[int]:
                     f"step {b} beyond this run's last step {available[-1]}; "
                     "use a 00z/12z IFS run (to 360 h) or omit --date to auto-pick one"
                 )
-            out += [s for s in available if a <= s <= b]
+            chosen = [s for s in available if a <= s <= b]
+            if not chosen:
+                raise ValueError(
+                    f"no published step in {part!r} (this stream publishes "
+                    f"{available[0]}..{available[-1]}; steps: {available})"
+                )
+            out += chosen
         else:
             out.append(int(part))
     bad = [s for s in out if s not in available]
@@ -476,19 +672,69 @@ def _parse_steps(spec: str, available: list[int]) -> list[int]:
     return out
 
 
-def _resolve_run(a) -> datetime:
-    if a.date:
-        return datetime.combine(_parse_date(a.date), datetime.min.time(), UTC).replace(
+class NoRun(RuntimeError):
+    """No source has the run; `tried` says what each one answered."""
+
+    def __init__(self, message: str, tried: str | None = None):
+        super().__init__(message)
+        self.tried = tried
+
+
+def _resolve_run(a, status=http_status, skip: dict[str, str] | None = None) -> Resolved:
+    """The run and the source that serves it (see resolve_source)."""
+    need = max_step(str(a.step)) if getattr(a, "step", None) is not None else None
+    run, probe = None, None
+    if getattr(a, "date", None):
+        run = datetime.combine(_parse_date(a.date), datetime.min.time(), UTC).replace(
             hour=int(a.time or 0)
         )
-    # Pick the latest run that has the furthest step requested (06/18z IFS stop at 144 h).
-    need = max_step(str(a.step)) if getattr(a, "step", None) is not None else None
-    if need is None and a.partial:
+        # A run named by --date must hold the first and the last step asked for.
+        probe = [0]
+        if need is not None:
+            steps = _parse_steps(str(a.step), steps_for(a.model, a.stream, run.hour, run.date()))
+            probe = sorted({steps[0], steps[-1]})
+    elif need is None and getattr(a, "partial", False):
         need = 0
-    run = latest_run(a.model, a.stream, step=need, source=a.source)
-    if run is None:
-        raise RuntimeError("no published run found in the last 72 h")
-    return run
+    # Without --date: the latest run that has the furthest step requested (06/18z IFS stop at
+    # 144 h).
+    r = resolve_source(
+        a.source,
+        a.model,
+        a.stream,
+        step=probe if run else need,
+        run=run,
+        status=status,
+        skip=skip,
+        type_=getattr(a, "type_", None),
+    )
+    if r.source is None:
+        raise NoRun(
+            f"run {run:%Y-%m-%d %Hz} is not published" if run else "no published run found",
+            r.reason,
+        )
+    return r
+
+
+def with_fallback(source: str, resolve, work):
+    """Run `work(resolved)`; with `source` auto, a refusal by data.ecmwf.int while it retrieves
+    (an index or a field answered 401/403 although the lookup did not) moves on to the mirrors:
+    `resolve(skip)` is asked again without it, and its reason says so. A named source stays
+    strict: the refusal propagates."""
+    skip: dict[str, str] = {}
+    resolved = resolve(skip)
+    while True:
+        try:
+            return work(resolved)
+        except OSError as e:  # urllib's URLError and requests' HTTPError are both OSErrors
+            refused = refusal(e, resolved.source)
+            if refused is None or source != AUTO or refused.source in skip:
+                raise
+            skip[refused.source] = _problem(refused.source, "refused", refused.status)
+            resolved = resolve(skip)
+
+
+def _source_line(source: str, reason: str | None) -> str:
+    return f"source: {source}" + (f" ({reason})" if reason else "")
 
 
 def _emit(a, data: dict, lines: list[str]) -> None:
@@ -496,6 +742,8 @@ def _emit(a, data: dict, lines: list[str]) -> None:
         print(json.dumps(data, indent=2))
     else:
         print("\n".join(lines))
+        if "source" in data:
+            print(_source_line(data["source"], data["source_reason"]))
         if "freshness" in data:
             f = data["freshness"]
             print(
@@ -508,7 +756,10 @@ def _emit(a, data: dict, lines: list[str]) -> None:
         )
 
 
-def main(argv=None) -> int:
+def main(argv=None, status=http_status, fetch=None) -> int:
+    """Run the command line. `status` (URL -> HTTP status or None) and `fetch` (URL -> text of
+    an index file) are the network calls, replaceable for tests."""
+    fetch = fetch or fetch_text
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -517,7 +768,13 @@ def main(argv=None) -> int:
     def common(sp, run=True):
         sp.add_argument("--model", default="ifs", help="ifs (default), aifs-single, aifs-ens")
         sp.add_argument("--stream", default=None, help="oper/enfo/wave/waef (default per model)")
-        sp.add_argument("--source", default="ecmwf", choices=list(ROOTS))
+        sp.add_argument(
+            "--source",
+            default=AUTO,
+            choices=SOURCE_CHOICES,
+            help="auto (default): data.ecmwf.int, else the Google then AWS mirrors of "
+            "ECMWF's Open Data; or one of them (ecmwf never falls back)",
+        )
         sp.add_argument("--json", action="store_true")
         if run:
             sp.add_argument("--date", help="YYYYMMDD; omit for latest complete run")
@@ -564,14 +821,15 @@ def main(argv=None) -> int:
         att = attribution()
 
         if a.cmd == "latest":
-            run = latest_run(a.model, a.stream, step=0 if a.partial else None, source=a.source)
-            if run is None:
-                return blocked(no_run_barrier(a.source), a.json, code=2)
+            res = _resolve_run(a, status)
+            run = res.run
             data = {
                 "model": a.model,
                 "stream": a.stream,
                 "run": _iso(run),
                 "complete": not a.partial,
+                "source": res.source,
+                "source_reason": res.reason,
                 "freshness": freshness(run, a.model),
                 "attribution": att,
             }
@@ -605,101 +863,126 @@ def main(argv=None) -> int:
             )
             return 0
 
-        run = _resolve_run(a)
-        available = steps_for(a.model, a.stream, run.hour, run.date())
+        def resolve(skip=None):
+            return _resolve_run(a, status, skip)
 
         if a.cmd == "url":
+            res = resolve()
+            run = res.run
+            available = steps_for(a.model, a.stream, run.hour, run.date())
             _parse_steps(str(a.step), available)
-            g = file_url(run, a.model, a.stream, a.step, a.type_, a.source)
+            g = file_url(run, a.model, a.stream, a.step, a.type_, res.source)
             data = {
                 "run": _iso(run),
                 "grib2": g,
                 "index": g[:-5] + "index",
+                "source": res.source,
+                "source_reason": res.reason,
                 "attribution": att,
             }
             _emit(a, data, [f"GRIB2: {g}", f"Index: {data['index']}"])
             return 0
 
-        steps = _parse_steps(a.step, available)
-        per_step = []
-        for s in steps:
-            idx_url = file_url(run, a.model, a.stream, s, a.type_, a.source, ext="index")
-            entries = parse_index(fetch_text(idx_url))
-            if a.cmd == "fields":
-                per_step.append((s, idx_url, entries))
-                continue
-            sel = select(
-                entries,
-                a.param.split(","),
-                a.levtype,
-                a.levelist.split(",") if a.levelist else None,
-                a.number.split(",") if a.number else None,
-            )
-            if not sel:
-                have = sorted({e["param"] for e in entries})
-                raise ValueError(f"no fields match at step {s}; params in file: {', '.join(have)}")
-            per_step.append((s, idx_url, sel))
+        def retrieve(res):
+            run = res.run
+            available = steps_for(a.model, a.stream, run.hour, run.date())
+            steps = _parse_steps(a.step, available)
+            per_step = []
+            for s in steps:
+                idx_url = file_url(run, a.model, a.stream, s, a.type_, res.source, ext="index")
+                entries = parse_index(fetch(idx_url))
+                if a.cmd == "fields":
+                    per_step.append((s, idx_url, entries))
+                    continue
+                sel = select(
+                    entries,
+                    a.param.split(","),
+                    a.levtype,
+                    a.levelist.split(",") if a.levelist else None,
+                    a.number.split(",") if a.number else None,
+                )
+                if not sel:
+                    have = sorted({e["param"] for e in entries})
+                    raise ValueError(
+                        f"no fields match at step {s}; params in file: {', '.join(have)}"
+                    )
+                per_step.append((s, idx_url, sel))
 
-        if a.cmd == "fields":
-            s, idx_url, entries = per_step[0]
-            summ = summarise_fields(entries)
+            if a.cmd == "fields":
+                s, idx_url, entries = per_step[0]
+                summ = summarise_fields(entries)
+                data = {
+                    "run": _iso(run),
+                    "step": s,
+                    **summ,
+                    "source": res.source,
+                    "source_reason": res.reason,
+                    "freshness": freshness(run, a.model),
+                    "attribution": att,
+                }
+                lines = [f"Fields in {a.model}/{a.stream} {_iso(run)} step {s}:"]
+                lines += [f"  {k}: {', '.join(v)}" for k, v in summ["params"].items()]
+                if summ["pressure_levels"]:
+                    lines.append(
+                        f"  pressure levels (hPa): {', '.join(map(str, summ['pressure_levels']))}"
+                    )
+                if summ["soil_levels"]:
+                    lines.append(f"  soil layers: {', '.join(map(str, summ['soil_levels']))}")
+                _emit(a, data, lines)
+                return 0
+
+            total = sum(estimate_bytes(sel) for _, _, sel in per_step)
+            nfields = sum(len(sel) for _, _, sel in per_step)
             data = {
                 "run": _iso(run),
-                "step": s,
-                **summ,
+                "model": a.model,
+                "stream": a.stream,
+                "steps": steps,
+                "fields": nfields,
+                "bytes": total,
+                "size": human_size(total),
+                "source": res.source,
+                "source_reason": res.reason,
                 "freshness": freshness(run, a.model),
                 "attribution": att,
             }
-            lines = [f"Fields in {a.model}/{a.stream} {_iso(run)} step {s}:"]
-            lines += [f"  {k}: {', '.join(v)}" for k, v in summ["params"].items()]
-            if summ["pressure_levels"]:
-                lines.append(
-                    f"  pressure levels (hPa): {', '.join(map(str, summ['pressure_levels']))}"
+
+            if a.cmd == "estimate":
+                _emit(
+                    a,
+                    data,
+                    [
+                        f"Request : {a.model}/{a.stream} {_iso(run)} steps {a.step} "
+                        f"params {a.param}",
+                        f"Estimate: {nfields} fields, {human_size(total)} "
+                        "(Range download of selected fields only)",
+                    ],
                 )
-            if summ["soil_levels"]:
-                lines.append(f"  soil layers: {', '.join(map(str, summ['soil_levels']))}")
-            _emit(a, data, lines)
-            return 0
+                return 0
 
-        total = sum(estimate_bytes(sel) for _, _, sel in per_step)
-        nfields = sum(len(sel) for _, _, sel in per_step)
-        data = {
-            "run": _iso(run),
-            "model": a.model,
-            "stream": a.stream,
-            "steps": steps,
-            "fields": nfields,
-            "bytes": total,
-            "size": human_size(total),
-            "freshness": freshness(run, a.model),
-            "attribution": att,
-        }
-
-        if a.cmd == "estimate":
+            # download
+            download_ranges(range_jobs(per_step), a.output, workers=a.workers)
+            data["output"] = a.output
             _emit(
                 a,
                 data,
                 [
-                    f"Request : {a.model}/{a.stream} {_iso(run)} steps {a.step} params {a.param}",
-                    f"Estimate: {nfields} fields, {human_size(total)} "
-                    "(Range download of selected fields only)",
+                    f"Downloaded {nfields} fields ({human_size(total)}) -> {a.output}",
+                    "Decode with earthkit-data (see the ecmwf-earthkit skill).",
                 ],
             )
             return 0
 
-        # download
-        download_ranges(range_jobs(per_step), a.output, workers=a.workers)
-        data["output"] = a.output
-        _emit(
-            a,
-            data,
-            [
-                f"Downloaded {nfields} fields ({human_size(total)}) -> {a.output}",
-                "Decode with earthkit-data (see the ecmwf-earthkit skill).",
-            ],
+        return with_fallback(a.source, resolve, retrieve)
+    except AccessRefused as e:
+        return blocked(refused_barrier(e.status), a.json, code=4)
+    except NoRun as e:
+        return blocked(
+            no_run_barrier(a.source, lambda u: status(u) is not None, e.tried), a.json, code=2
         )
-        return 0
-    except (ValueError, RuntimeError, urllib.error.URLError) as e:
+    except (ValueError, RuntimeError, OSError) as e:
+        if refused := refusal(e, a.source):  # --source ecmwf: answered 401/403 after the run
+            return blocked(refused_barrier(refused.status), a.json, code=4)
         if _network_error(e):
             import ecmwf_status
 

@@ -392,7 +392,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="ifs", choices=["ifs", "aifs-single"])
     p.add_argument("--steps", default="0-240", help="e.g. 0-240 | 0-48 | 0,24,48")
     p.add_argument("--params", default=",".join(DEFAULT_PARAMS))
-    p.add_argument("--source", default="ecmwf", choices=list(oc.ROOTS))
+    p.add_argument(
+        "--source",
+        default=oc.AUTO,
+        choices=oc.SOURCE_CHOICES,
+        help="auto (default): data.ecmwf.int, else the Google then AWS mirrors of ECMWF's Open "
+        "Data; or one of them (ecmwf never falls back)",
+    )
     p.add_argument("--date", help="YYYYMMDD (default: latest run covering --steps)")
     p.add_argument("--time", type=int, help="run hour")
     p.add_argument("--file", help="decode an existing GRIB file instead of downloading")
@@ -425,75 +431,104 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv=None) -> int:
+def main(argv=None, status=oc.http_status, fetch_text=oc.fetch_text) -> int:
+    """`status` and `fetch_text` are the network calls of the run lookup, replaceable for tests."""
     p = build_parser()
     a = p.parse_args(argv)
     params = request_params(a.params, a.indices)
     if a.next_hours:  # newest run can be ~13 h old: fetch enough lead time, trim afterwards
         a.steps = f"0-{-(-(a.next_hours + MAX_RUN_AGE_H) // 6) * 6}"
 
+    def resolve(skip=None):
+        """The run and the source serving it, for the steps asked."""
+        run = None
+        probe = oc.max_step(a.steps)
+        if a.date:
+            run = datetime.strptime(a.date, "%Y%m%d").replace(hour=a.time or 0, tzinfo=UTC)
+            steps = oc._parse_steps(a.steps, oc.steps_for(a.model, "oper", run.hour, run.date()))
+            probe = sorted({steps[0], steps[-1]})  # the source must hold both ends
+        served = oc.resolve_source(
+            a.source, a.model, "oper", step=probe, run=run, status=status, skip=skip
+        )
+        if served.source is None:
+            raise oc.NoRun("no published run found", served.reason)
+        return served
+
+    def retrieve(served):
+        """Index files, then the fields; a refusal here sends with_fallback to the next source."""
+        run = served.run
+        steps = oc._parse_steps(a.steps, oc.steps_for(a.model, "oper", run.hour, run.date()))
+        per_step, nbytes = [], 0
+        for s in steps:
+            idx_url = oc.file_url(run, a.model, "oper", s, source=served.source, ext="index")
+            sel = oc.select(oc.parse_index(fetch_text(idx_url)), params, "sfc")
+            per_step.append((s, idx_url, sel))
+            nbytes += oc.estimate_bytes(sel)
+        if a.estimate_only:
+            return None, nbytes, served, steps
+        how = oc._source_line(served.source, served.reason)
+        print(
+            f"Downloading ~{oc.human_size(nbytes)} from ECMWF Open Data "
+            f"({a.model} {run:%Y-%m-%d %H}z; {how})...",
+            file=sys.stderr,
+        )
+        # Library banners (licence notice, connection limits) go to stdout; keep stdout clean
+        # for --json/--csv consumers.
+        with contextlib.redirect_stdout(sys.stderr):
+            if a.fetcher == "earthkit":
+                fl = fetch(a.model, params, steps, run, served.source)
+            else:
+                import earthkit.data as ekd
+
+                fd, tmp_path = tempfile.mkstemp(suffix=".grib2")
+                os.close(fd)
+                atexit.register(os.unlink, tmp_path)
+                oc.download_ranges(oc.range_jobs(per_step), tmp_path, workers=a.workers)
+                fl = ekd.from_source("file", tmp_path).to_fieldlist()
+            len(fl)  # force download/decode inside the redirect
+        return fl, nbytes, served, steps
+
     try:
-        nbytes = 0
+        served = None
         if a.file:
             import earthkit.data as ekd
 
             fl = ekd.from_source("file", a.file).to_fieldlist()
             nbytes = os.path.getsize(a.file)
         else:
-            if a.date:
-                run = datetime.strptime(a.date, "%Y%m%d").replace(hour=a.time or 0, tzinfo=UTC)
-            else:
-                run = oc.latest_run(a.model, "oper", step=oc.max_step(a.steps), source=a.source)
-                if run is None:
-                    raise RuntimeError("no published run found in the last 72 h")
-            steps = oc._parse_steps(a.steps, oc.steps_for(a.model, "oper", run.hour, run.date()))
-            per_step = []
-            for s in steps:
-                idx_url = oc.file_url(run, a.model, "oper", s, source=a.source, ext="index")
-                sel = oc.select(oc.parse_index(oc.fetch_text(idx_url)), params, "sfc")
-                per_step.append((s, idx_url, sel))
-                nbytes += oc.estimate_bytes(sel)
+            fl, nbytes, served, steps = oc.with_fallback(a.source, resolve, retrieve)
             if a.estimate_only:
                 print(
                     json.dumps(
                         {
-                            "run": run.strftime("%Y-%m-%dT%H:%MZ"),
+                            "run": served.run.strftime("%Y-%m-%dT%H:%MZ"),
                             "steps": len(steps),
                             "bytes": nbytes,
                             "size": oc.human_size(nbytes),
+                            "source": served.source,
+                            "source_reason": served.reason,
                             "note": access_note(nbytes),
                         },
                         indent=2,
                     )
                 )
                 return 0
-            print(
-                f"Downloading ~{oc.human_size(nbytes)} from ECMWF Open Data "
-                f"({a.model} {run:%Y-%m-%d %H}z)...",
-                file=sys.stderr,
-            )
-            # Library banners (licence notice, connection limits) go to stdout; keep stdout clean
-            # for --json/--csv consumers.
-            with contextlib.redirect_stdout(sys.stderr):
-                if a.fetcher == "earthkit":
-                    fl = fetch(a.model, params, steps, run, a.source)
-                else:
-                    import earthkit.data as ekd
-
-                    fd, tmp_path = tempfile.mkstemp(suffix=".grib2")
-                    os.close(fd)
-                    atexit.register(os.unlink, tmp_path)
-                    oc.download_ranges(oc.range_jobs(per_step), tmp_path, workers=a.workers)
-                    fl = ekd.from_source("file", tmp_path).to_fieldlist()
-                len(fl)  # force download/decode inside the redirect
     except ImportError as e:
         return oc.blocked(earthkit_barrier(str(e)), a.json, code=3)
+    except oc.AccessRefused as e:
+        return oc.blocked(oc.refused_barrier(e.status), a.json, code=4)
+    except oc.NoRun as e:
+        return oc.blocked(
+            oc.no_run_barrier(a.source, lambda url: status(url) is not None, e.tried),
+            a.json,
+            code=2,
+        )
     except RuntimeError as e:
-        if "no published run" in str(e):
-            return oc.blocked(oc.no_run_barrier(a.source), a.json, code=2)
         print(f"error: {e}", file=sys.stderr)
         return 2
     except (ValueError, OSError) as e:
+        if refused := oc.refusal(e, a.source):  # --source ecmwf: answered 401/403
+            return oc.blocked(oc.refused_barrier(refused.status), a.json, code=4)
         print(f"error: {e}", file=sys.stderr)
         return 2
 
@@ -506,6 +541,8 @@ def main(argv=None) -> int:
         return 2
     res.update(shape_output(res["series"], a.tz, a.from_now, a.daily, next_hours=a.next_hours))
     res["model"] = a.model
+    if served:
+        res["source"], res["source_reason"] = served.source, served.reason
     res["note"] = access_note(nbytes)
     if res["run"]:
         res["freshness"] = oc.freshness(

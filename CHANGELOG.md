@@ -74,6 +74,22 @@ The four workflows now only read the repository.
 
 ### Fixed
 
+- `ecmwf-open-data`: the scripts keep working when data.ecmwf.int refuses access (HTTP 401 or 403).
+  `odcatalog.py` and `odpoint.py` take `--source auto` as the new default: they ask data.ecmwf.int
+  first and, when it refuses access, is unreachable or has no run, read the same files from
+  ECMWF's own Google bucket, then its AWS bucket. The latest run is looked up on each source
+  separately. The text output says `source: google (data.ecmwf.int refused access: HTTP 401)`, and
+  `--json` has `source` and `source_reason`. `--source ecmwf` never falls back: when refused it
+  prints a BLOCKED report (exit 4) that points to `--source auto` and asks for no credentials.
+  The earthkit-data recipe that fetches Open Data names the Google bucket (`source="google"`)
+  because the earthkit-data source has no fallback of its own. `make references` reads Open Data
+  the same way. `check_skills.py` now rejects `: ` and ` #` in unquoted frontmatter values, which
+  are not valid YAML. A refusal that earthkit-data's downloads report (a `requests` error) is
+  handled like urllib's: `auto` moves to a mirror and `--source ecmwf` prints the BLOCKED report.
+  The latest-run and dated lookups ask for the stream and `--type` you requested, and a `--step`
+  range that matches no published step is an error message, not a traceback. `make check-endpoints` warns
+  about a refusal by data.ecmwf.int instead of passing silently, and now also probes the two
+  buckets.
 - `ecmwf-destine`: answers about DestinE data now credit both the European Union and the
   Destination Earth Platform. The skill and `destine.py` give the exact sentence of the terms
   (3.4) without brackets; the terms' template stays in the `template` field.

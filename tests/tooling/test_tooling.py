@@ -213,3 +213,25 @@ def test_render_fields_is_independent_of_upstream_order():
     a = {"params": {"sfc": ["2t", "tp"], "pl": ["t"]}, "pressure_levels": [850]}
     b = {"params": {"pl": ["t"], "sfc": ["tp", "2t"]}, "pressure_levels": [850]}
     assert regen.render_fields({"ifs": a}, PARAMDB) == regen.render_fields({"ifs": b}, PARAMDB)
+
+
+def test_fetch_fields_uses_a_mirror_when_data_ecmwf_int_refuses():
+    fetched = []
+
+    def status(url):
+        if "data.ecmwf.int" in url:
+            return 401
+        return 200 if "storage.googleapis.com" in url else 404
+
+    def fetch(url):
+        fetched.append(url)
+        return (FIXTURES / "ifs-oper-24h.index").read_text()
+
+    fields = regen.fetch_fields(status=status, fetch=fetch)
+    assert set(fields) == {"ifs", "aifs-single"} and "2t" in fields["ifs"]["params"]["sfc"]
+    assert fetched and all(u.startswith("https://storage.googleapis.com/") for u in fetched)
+
+
+def test_fetch_fields_reports_when_no_source_has_a_run():
+    with pytest.raises(RuntimeError, match=r"data\.ecmwf\.int refused access"):
+        regen.fetch_fields(status=lambda url: 401 if "data.ecmwf.int" in url else 404)

@@ -265,15 +265,28 @@ def fetch_paramdb() -> dict:
     return out
 
 
-def fetch_fields() -> dict:
+def fetch_fields(status=None, fetch=None) -> dict:
+    """Field lists of the latest IFS and AIFS runs. data.ecmwf.int may refuse access, so the
+    source is the one `odcatalog` picks (--source auto); `status` and `fetch` are its network
+    calls, replaceable for tests."""
     od = _load("ecmwf-open-data", "odcatalog")
+    status, fetch = status or od.http_status, fetch or od.fetch_text
     models = {}
     for model in ("ifs", "aifs-single"):
-        # Latest complete run (final step published), so the catalogue describes a fully
-        # published run rather than one still arriving.
-        run = od.latest_run(model, "oper")
-        entries = od.parse_index(od.fetch_text(od.file_url(run, model, "oper", 24, ext="index")))
-        models[model] = od.summarise_fields(entries)
+
+        def resolve(skip, model=model):
+            # Latest complete run (final step published), so the catalogue describes a fully
+            # published run rather than one still arriving.
+            found = od.resolve_source(od.AUTO, model, "oper", status=status, skip=skip)
+            if found.source is None:
+                raise RuntimeError(f"no published {model} run found: {found.reason}")
+            return found
+
+        def read(found, model=model):
+            url = od.file_url(found.run, model, "oper", 24, source=found.source, ext="index")
+            return od.summarise_fields(od.parse_index(fetch(url)))
+
+        models[model] = od.with_fallback(od.AUTO, resolve, read)
     return models
 
 

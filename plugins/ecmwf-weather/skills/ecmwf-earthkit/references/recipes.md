@@ -61,8 +61,10 @@ Concatenate FieldLists with `ekd.concat(a, b)` (`a + b` is arithmetic). Slice wi
 # needs network
 import earthkit.data as ekd
 
-ens = ekd.from_source("ecmwf-open-data", model="ifs", stream="enfo", type="pf", param="2t",
-                      step=24, number=[1, 2, 3, 4, 5]).to_fieldlist()     # no date = latest
+# source="google" is ECMWF's own Open Data bucket: the default "ecmwf" (data.ecmwf.int) can
+# refuse access with HTTP 401 and this source has no fallback. "aws" is the other mirror.
+ens = ekd.from_source("ecmwf-open-data", source="google", model="ifs", stream="enfo", type="pf",
+                      param="2t", step=24, number=[1, 2, 3, 4, 5]).to_fieldlist()  # no date = latest
 print(len(ens))
 # [cds]:      ekd.from_source("cds", "reanalysis-era5-single-levels", request)
 # [cds]:      ekd.from_source("ads", "cams-global-atmospheric-composition-forecasts", request)

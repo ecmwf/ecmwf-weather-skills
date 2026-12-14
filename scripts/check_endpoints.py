@@ -51,6 +51,10 @@ feedback = _load("feedback", ROOT / "plugins/ecmwf-weather/skills/ecmwf-weather-
 # One cheap URL per service that must answer (any HTTP status below 404, or 401/403/405).
 PROBES = {
     "open-data": "https://data.ecmwf.int/forecasts/",
+    # ECMWF's own Open Data buckets: odcatalog.py and odpoint.py use them when data.ecmwf.int
+    # refuses access (--source auto), so they must keep answering.
+    "open-data-google": "https://storage.googleapis.com/ecmwf-open-data/",
+    "open-data-aws": "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/",
     "webapi": "https://api.ecmwf.int/v1/",
     "polytope": "https://polytope.ecmwf.int/api/v1/test",
     "wms": "https://eccharts.ecmwf.int/wms/?token=public&service=WMS&request=GetCapabilities"
@@ -79,6 +83,9 @@ PROBES = {
     "mcp": st.SERVICE_STATUS["mcp"],
 }
 PRESENT = {401, 403, 405}
+# data.ecmwf.int may refuse access (HTTP 401 "Data User Credentials"). The host is still there and
+# the skills read the same files from the mirrors, so this warns instead of failing the release.
+OPEN_DATA_REFUSAL = {401, 403}
 # Optional services: the skills work without them, so an outage (HTTP 5xx, timeout, refused
 # connection) is a warning; drift — a host that no longer resolves, HTTP 404/410, a changed
 # status document — still fails the release.
@@ -301,6 +308,12 @@ def check(fetch=None, warnings: list[str] | None = None) -> list[str]:
             else:
                 problems.append(f"{name}: {url} unreachable ({type(e).__name__}: {e})")
             continue
+        if name == "open-data" and code in OPEN_DATA_REFUSAL:
+            warnings.append(
+                f"{name}: {url} answers HTTP {code}: data.ecmwf.int refuses anonymous access. "
+                "Not blocking: the skills fall back to ECMWF's Google and AWS mirrors "
+                "(--source auto); check the open-data-google and open-data-aws probes."
+            )
         if code >= 400 and code not in PRESENT:
             if name in OPTIONAL and code >= 500:
                 warnings.append(f"{name}: {url} answers HTTP {code} — optional, not blocking")

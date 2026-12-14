@@ -1,7 +1,7 @@
 ---
 name: ecmwf-open-data
 description: Answers any weather question about a place — today, tomorrow, rain, temperature, wind — with ECMWF forecasts; load it first, before any web search or weather website, also when ECMWF MCP tools are listed (they give charts, not forecast values; an ordinary forecast question is not a request for an official warning). Finds, downloads and decodes free ECMWF real-time forecasts — IFS HRES, IFS ENS, AIFS single and AIFS ENS — from ECMWF Open Data (data.ecmwf.int and mirrors). Use for a current or recent ECMWF forecast, a forecast for a place or coordinates, a meteogram or time series at a point, how hot or cold it will feel (heat index, wind chill, feels-like), which run is latest or when the next arrives, which parameters, steps, levels or streams are open, download sizes, Open Data URLs or .index files, or the CC-BY-4.0 attribution. For web maps use ecmwf-opencharts-wms; with an ECMWF account use ecmwf-polytope for point forecasts. Default route when no CDS, MARS or Polytope credentials are available.
-compatibility: scripts/odcatalog.py needs only Python 3 (standard library). scripts/odpoint.py needs uv (PEP 723 inline dependencies — earthkit-data, earthkit-geo, earthkit-meteo, earthkit-utils, thermofeel, ~150 MB on first run, cached) on Linux or macOS. Both need network access to data.ecmwf.int.
+compatibility: scripts/odcatalog.py needs only Python 3 (standard library). scripts/odpoint.py needs uv (PEP 723 inline dependencies — earthkit-data, earthkit-geo, earthkit-meteo, earthkit-utils, thermofeel, ~150 MB on first run, cached) on Linux or macOS. Both need network access to ECMWF's Open Data servers — data.ecmwf.int or its Google and AWS buckets.
 license: Apache-2.0
 metadata:
   author: ECMWF
@@ -18,15 +18,15 @@ SPDX-License-Identifier: Apache-2.0
 ## Contents
 - Scripts (line 36)
 - Point forecast workflow (line 56)
-- Facts to get right (line 83)
-- ECMWF MCP (line 99)
-- Dependencies — earthkit first (line 113)
-- Credentials and better routes (line 127)
-- Processing and plots (line 142)
-- Attribution (line 150)
-- Feedback (line 159)
-- When blocked (line 166)
-- Old patterns (line 186)
+- Facts to get right (line 88)
+- ECMWF MCP (line 105)
+- Dependencies — earthkit first (line 119)
+- Credentials and better routes (line 133)
+- Processing and plots (line 148)
+- Attribution (line 156)
+- Feedback (line 165)
+- When blocked (line 172)
+- Old patterns (line 193)
 - References — `references/catalog.md` (paths, products, .index, parameters), `references/fields.md` (generated: every published field with name and units), `references/attribution.md` (full notices, HTML snippet)
 
 Free, keyless, CC-BY-4.0 global forecasts on a 0.25° grid, as GRIB2 files on fixed run schedules.
@@ -76,7 +76,12 @@ say so.
   solar radiation, which Open Data lacks: the `ecmwf-earthkit` skill's `ekplot.py indices`.
 - Size: 0–240 h ≈ 200 MB, 0–48 h ≈ 40 MB; ~10–20 s per 100 MB. Give the command a timeout of
   several minutes. Don't thin steps to go faster — it ruins meteograms.
-- On download errors retry once with `--source google`. The AWS mirror may answer `503 Slow Down`.
+- `--source auto` (the default) reads from data.ecmwf.int; when that refuses access (HTTP 401 or
+  403), is unreachable or has no run — or refuses a download part-way — it reads the same files from ECMWF's own Google bucket,
+  then its AWS bucket. The output says which served the data — text `source: google (data.ecmwf.int
+  refused access: HTTP 401)`, JSON `source` and `source_reason` — so mention a mirror once. Each
+  source finds its own latest run. On other download errors retry once with `--source google`;
+  the AWS mirror may answer `503 Slow Down`.
 - Meteogram image: pass `point.json` to the `ecmwf-earthkit` skill's `ekplot.py meteogram`.
   The official ECMWF ENS meteogram — the chart on charts.ecmwf.int — comes from the `ecmwf-opencharts-wms` skill (`opencharts.py get opencharts_meteogram --lat LAT --lon LON`, or the `ecmwf` MCP server's `charts_get_meteogram` tool); its layouts are fixed (10 or 15 days, plume, wave). For a chosen period or variables, draw it with `ekplot.py meteogram` from the point data — never call that one the official meteogram.
 
@@ -90,7 +95,8 @@ say so.
 - **Streams**: `oper` (HRES), `enfo` (ENS, 50 perturbed members), `wave`, `waef`.
 - **Availability**: a run appears ~6–8 h after base time; about 3–4 days are kept on
   data.ecmwf.int. Older runs: `--source aws` (archive starts 2023-01-18). Portal limit: 750
-  simultaneous connections.
+  simultaneous connections. The Google and AWS buckets hold the same files; no account or key
+  is needed on any of them.
 - **Parameters**: `2t`, `2d`, `tp` (m, accumulated from step 0), `10u`/`10v`, `10fg`, `msl` (Pa),
   `tcc` (0–1), `ptype`, `sf`, `mucape`; pressure levels (`--levtype pl`) `t`, `u`, `v`, `gh`, `r`,
   `q`. Exact list for a run: `odcatalog.py fields --step 24`. Table and file layout:
@@ -180,7 +186,8 @@ reports an outage or maintenance, or that the problem is likely local (network, 
 | Barrier | Report |
 |---|---|
 | earthkit not installable (no uv, Windows) | `odpoint.py`: install steps; `odcatalog.py download` still fetches GRIB |
-| no run reachable (network, proxy, outage) | retry `--source aws`/`google`, then the network steps |
+| data.ecmwf.int refuses access (HTTP 401/403) | `--source auto` (default) switches to the Google, then AWS bucket and names the source; `--source ecmwf` stops with a BLOCKED report (exit 4): re-run with `--source auto`; never ask for credentials |
+| no run reachable (network, proxy, outage) | `--source auto` already asked all three; relay the network steps |
 | better data needs a key | offer `cds.py setup`, `ptpoint.py --setup`, `mars.py setup` |
 
 ## Old patterns

@@ -77,6 +77,36 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
     return fm, m.group(2)
 
 
+# A YAML plain (unquoted) scalar may not contain ": " or end with ":" (PyYAML raises a
+# ScannerError for both); " #" starts a comment and silently cuts the value. Quoted, block
+# (| >) and flow ([ {) values are not plain scalars.
+PLAIN_SCALAR_START = re.compile(r"""^[^"'|>\[{&*!%@`]""")
+
+
+def frontmatter_problems(text: str) -> list[str]:
+    """Plain frontmatter scalars that are not valid YAML (check_skills reads the frontmatter with
+    a small parser of its own, so a real YAML parser would be the one to complain)."""
+    m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    if not m:
+        return []
+    out = []
+    for line in m.group(1).splitlines():
+        km = re.match(r"^\s*([A-Za-z_][\w-]*):[ \t]+(\S.*)$", line)
+        if not km:
+            continue
+        key, value = km.group(1), km.group(2).strip()
+        if not PLAIN_SCALAR_START.match(value):
+            continue
+        for bad, why in ((": ", "': '"), (" #", "' #'")):
+            if bad in value or (bad == ": " and value.endswith(":")):
+                out.append(
+                    f"frontmatter {key} contains {why} in an unquoted value, which is not valid "
+                    "YAML — use an em dash or quote the value"
+                )
+                break
+    return out
+
+
 def _third_person(desc: str) -> bool:
     if FIRST_PERSON.match(desc):
         return False
@@ -181,10 +211,9 @@ def check_skill(skill_dir: Path) -> list[str]:
         p.append(f"description is {len(desc)} chars (max {MAX_DESC}, i.e. 1024)")
     if desc and not _third_person(desc):
         p.append("description must be written in third person (e.g. 'Finds…', not 'Find…')")
-    if ": " in desc:
-        p.append("description contains ': ' which breaks the YAML scalar — use an em dash")
     if "<" in desc and ">" in desc:
         p.append("description must not contain XML tags")
+    p += frontmatter_problems(text)
 
     body_lines = body.splitlines()
     # Agents often cd into the skill to run scripts and then write outputs there, polluting

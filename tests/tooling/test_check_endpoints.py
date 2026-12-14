@@ -453,3 +453,34 @@ def test_other_answers_are_not_retried():
     probs = ce.check(fetch=ce.retrying(gone, delay=0))
     assert any("data.ecmwf.int" in p and "404" in p for p in probs), probs
     assert calls["n"] == 1
+
+
+# --- data.ecmwf.int may refuse access: the skills then use ECMWF's own mirrors -----------------
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_open_data_refusing_access_warns_but_does_not_block_a_release(code):
+    warnings: list[str] = []
+    probs = ce.check(fetch=fetcher({"data.ecmwf.int": (code, "")}), warnings=warnings)
+    assert probs == []
+    (w,) = [w for w in warnings if "data.ecmwf.int" in w]
+    assert str(code) in w and "mirror" in w and "--source auto" in w
+
+
+def test_open_data_answering_normally_gives_no_warning():
+    warnings: list[str] = []
+    assert ce.check(fetch=fetcher(), warnings=warnings) == []
+    assert not any("data.ecmwf.int" in w for w in warnings)
+
+
+def test_the_open_data_mirrors_are_probed_because_the_skills_fall_back_to_them():
+    assert ce.PROBES["open-data-google"].startswith(
+        "https://storage.googleapis.com/ecmwf-open-data"
+    )
+    assert ce.PROBES["open-data-aws"].startswith("https://ecmwf-forecasts.s3.eu-central-1.")
+
+
+@pytest.mark.parametrize("host", ["storage.googleapis.com", "ecmwf-forecasts.s3"])
+def test_a_mirror_that_stops_answering_blocks_a_release(host):
+    probs = ce.check(fetch=fetcher({host: (404, "")}))
+    assert any(host in p and "404" in p for p in probs), probs

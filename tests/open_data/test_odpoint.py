@@ -291,3 +291,233 @@ def test_cli_table_shows_empty_cells_for_missing_values():
     lines = out.stdout.splitlines()
     assert any(line.startswith("2026-10-09T12:00Z") for line in lines)
     assert any(line.startswith("Indices: Feels-like indices") for line in lines)
+
+
+# --- source selection: auto falls back to ECMWF's mirrors ------------------------------------
+
+
+def fake_status(**by_host):
+    def status(url):
+        for host, code in by_host.items():
+            if host in url:
+                return code(url) if callable(code) else code
+        return 404
+
+    return status
+
+
+def index_text():
+    return (FIXTURES / "ifs-oper-24h.index").read_text()
+
+
+def estimate(odp, capsys, *extra, status, fetch_text=lambda url: index_text()):
+    rc = odp.main(
+        ["--lat", "51.5", "--lon", "-0.12", "--steps", "0-12", "--estimate-only", *extra],
+        status=status,
+        fetch_text=fetch_text,
+    )
+    out = capsys.readouterr()
+    return rc, out.out, out.err
+
+
+def test_default_source_is_auto(odp):
+    assert odp.build_parser().parse_args(["--lat", "1", "--lon", "2"]).source == "auto"
+
+
+def test_point_forecast_falls_back_to_google_and_says_so(odp, capsys):
+    fetched = []
+
+    def fetch_text(url):
+        fetched.append(url)
+        return index_text()
+
+    status = fake_status(**{"data.ecmwf.int": 401, "storage.googleapis.com": 200})
+    rc, out, _ = estimate(odp, capsys, status=status, fetch_text=fetch_text)
+    data = json.loads(out)
+    assert rc == 0
+    assert data["source"] == "google"
+    assert data["source_reason"] == "data.ecmwf.int refused access: HTTP 401"
+    assert fetched and all(u.startswith("https://storage.googleapis.com/") for u in fetched)
+
+
+def test_point_forecast_from_data_ecmwf_int_has_no_fallback_reason(odp, capsys):
+    rc, out, _ = estimate(odp, capsys, status=fake_status(**{"data.ecmwf.int": 200}))
+    data = json.loads(out)
+    assert rc == 0 and (data["source"], data["source_reason"]) == ("ecmwf", None)
+
+
+def test_point_forecast_explicit_ecmwf_refused_is_blocked_exit_4(odp, capsys):
+    rc, _, err = estimate(
+        odp, capsys, "--source", "ecmwf", status=fake_status(**{"data.ecmwf.int": 401})
+    )
+    assert rc == 4 and err.startswith("BLOCKED:") and "--source auto" in err
+
+
+def test_point_forecast_explicit_ecmwf_401_while_reading_an_index_is_blocked(odp, capsys):
+    import io
+    import urllib.error
+
+    def fetch_text(url):
+        raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, io.BytesIO())
+
+    rc, _, err = estimate(
+        odp,
+        capsys,
+        "--source",
+        "ecmwf",
+        "--date",
+        "20261214",
+        "--time",
+        "0",
+        status=fake_status(),
+        fetch_text=fetch_text,
+    )
+    assert rc == 4 and err.startswith("BLOCKED:")
+
+
+def test_earthkit_fetcher_gets_the_source_that_served_the_run(odp, monkeypatch, capsys):
+    seen = {}
+
+    def fake_fetch(model, params, steps, run, source):
+        seen["source"] = source
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(odp, "fetch", fake_fetch)
+    status = fake_status(**{"data.ecmwf.int": 403, "ecmwf-forecasts.s3": 200})
+    rc = odp.main(
+        ["--lat", "51.5", "--lon", "-0.12", "--steps", "0-12", "--fetcher", "earthkit"],
+        status=status,
+        fetch_text=lambda url: index_text(),
+    )
+    capsys.readouterr()
+    assert rc == 2 and seen["source"] == "aws"
+
+
+def test_point_forecast_date_probes_the_requested_steps(odp, capsys):
+    def google(url):  # holds the run's first step only
+        return 200 if "-0h-" in url else 404
+
+    status = fake_status(
+        **{"data.ecmwf.int": 401, "storage.googleapis.com": google, "ecmwf-forecasts.s3": 200}
+    )
+    rc, out, _ = estimate(odp, capsys, "--date", "20261214", "--time", "0", status=status)
+    data = json.loads(out)
+    assert rc == 0 and data["source"] == "aws"
+
+
+def test_point_forecast_moves_to_a_mirror_when_a_refusal_comes_during_retrieval(odp, capsys):
+    import io
+    import urllib.error
+
+    fetched = []
+
+    def fetch_text(url):
+        fetched.append(url)
+        if "data.ecmwf.int" in url:
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO())
+        return index_text()
+
+    status = fake_status(**{"data.ecmwf.int": 200, "storage.googleapis.com": 200})
+    rc, out, _ = estimate(odp, capsys, status=status, fetch_text=fetch_text)
+    data = json.loads(out)
+    assert rc == 0 and data["source"] == "google"
+    assert data["source_reason"] == "data.ecmwf.int refused access: HTTP 403"
+    assert fetched[-1].startswith("https://storage.googleapis.com/")
+
+
+# --- errors raised by requests (the earthkit fetcher) count like urllib's --------------------
+
+
+class RequestsStyleHTTPError(OSError):
+    def __init__(self, status, url):
+        super().__init__(f"{status} Client Error for url: {url}")
+        self.response = type("Response", (), {"status_code": status, "url": url})()
+
+
+def refusing_ecmwf_fetch(seen):
+    def fake_fetch(model, params, steps, run, source):
+        seen.append(source)
+        if source == "ecmwf":
+            raise RequestsStyleHTTPError(401, "https://data.ecmwf.int/forecasts/x.index")
+        raise RuntimeError("stop here")
+
+    return fake_fetch
+
+
+def test_earthkit_fetcher_requests_error_moves_auto_to_a_mirror(odp, monkeypatch, capsys):
+    seen: list[str] = []
+    monkeypatch.setattr(odp, "fetch", refusing_ecmwf_fetch(seen))
+    status = fake_status(**{"data.ecmwf.int": 200, "storage.googleapis.com": 200})
+    rc = odp.main(
+        ["--lat", "51.5", "--lon", "-0.12", "--steps", "0-12", "--fetcher", "earthkit"],
+        status=status,
+        fetch_text=lambda url: index_text(),
+    )
+    capsys.readouterr()
+    assert seen == ["ecmwf", "google"] and rc == 2  # 2: the stand-in stops after the mirror
+
+
+def test_earthkit_fetcher_requests_error_is_blocked_for_explicit_ecmwf(odp, monkeypatch, capsys):
+    monkeypatch.setattr(odp, "fetch", refusing_ecmwf_fetch([]))
+    rc = odp.main(
+        [
+            "--lat",
+            "51.5",
+            "--lon",
+            "-0.12",
+            "--steps",
+            "0-12",
+            "--fetcher",
+            "earthkit",
+            "--source",
+            "ecmwf",
+        ],
+        status=fake_status(**{"data.ecmwf.int": 200}),
+        fetch_text=lambda url: index_text(),
+    )
+    err = capsys.readouterr().err
+    assert rc == 4 and "\nBLOCKED: data.ecmwf.int refused access" in err and "--source auto" in err
+
+
+def test_point_forecast_dated_range_with_no_published_steps_is_exit_2(odp, capsys):
+    rc = odp.main(
+        ["--lat", "1", "--lon", "2", "--steps", "1-2", "--date", "20261214", "--time", "0"],
+        status=fake_status(),
+        fetch_text=lambda url: index_text(),
+    )
+    err = capsys.readouterr().err
+    assert rc == 2 and "1-2" in err and "Traceback" not in err
+
+
+@pytest.mark.earthkit
+def test_a_real_earthkit_data_401_is_recognised_as_a_refusal(odp, monkeypatch):
+    """earthkit-data's ecmwf-open-data source raises requests.HTTPError on a refused index."""
+    import http.server
+    import threading
+
+    class Refusing(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="Data User Credentials"')
+            self.end_headers()
+
+        do_HEAD = do_GET
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Refusing)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        root = f"http://127.0.0.1:{srv.server_port}"
+        monkeypatch.setitem(odp.oc.ROOTS, "ecmwf", root)
+        from datetime import datetime, timezone
+
+        run = datetime(2026, 12, 14, 0, tzinfo=timezone.utc)
+        with pytest.raises(OSError) as e:
+            odp.fetch("ifs", ["2t"], [0], run, root)  # the source may be a URL
+        assert odp.oc.error_status(e.value) == 401
+        assert odp.oc.refusal(e.value).status == 401
+    finally:
+        srv.shutdown()
+        srv.server_close()

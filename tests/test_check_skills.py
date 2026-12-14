@@ -62,6 +62,18 @@ def test_good_skill_has_no_problems(tmp_path):
         (lambda s: s.replace("Processes demo", "Process demo"), "third person"),
         (lambda s: s.replace("Processes demo", "I can process demo"), "third person"),
         (lambda s: s.replace("Use when the user", "Use when: the user"), "': '"),
+        (
+            lambda s: s.replace("license: Apache-2.0", "compatibility: needs servers: a or b"),
+            "compatibility",
+        ),
+        (
+            lambda s: s.replace("license: Apache-2.0", "compatibility: runs # not a comment"),
+            "compatibility",
+        ),
+        (
+            lambda s: s.replace("license: Apache-2.0", "compatibility: needs a, b, or:"),
+            "compatibility",
+        ),
         (lambda s: s.replace("## Contents", "## Stuff"), "table of contents"),
         (lambda s: s + "See references\\details.md\n", "backslash"),
         (lambda s: s.replace("never inside the\nskill directory", "anywhere"), "skill directory"),
@@ -230,3 +242,19 @@ def test_hand_rolled_plotting_code_is_rejected(tmp_path):
         "earthkit" in p and "details.md" in p
         for p in cs.check_skill(make_skill(tmp_path, GOOD, refs))
     )
+
+
+def test_quoted_frontmatter_scalars_may_contain_colons(tmp_path):
+    text = GOOD.replace("license: Apache-2.0", 'compatibility: "needs servers: a or b"')
+    assert cs.check_skill(make_skill(tmp_path, text)) == []
+
+
+def test_every_frontmatter_scalar_of_every_skill_is_valid_yaml():
+    for f in sorted(SKILLS.glob("*/SKILL.md")):
+        assert cs.frontmatter_problems(f.read_text()) == [], f
+
+
+def test_frontmatter_check_matches_pyyaml_on_plain_scalars():
+    for value, valid in [("a: b", False), ("b:", False), ("x:y", True), ("a, b", True)]:
+        problems = cs.frontmatter_problems(f"---\nkey: {value}\n---\nbody\n")
+        assert (problems == []) == valid, value

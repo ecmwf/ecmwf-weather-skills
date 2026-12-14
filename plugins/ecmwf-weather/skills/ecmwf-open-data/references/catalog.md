@@ -11,11 +11,21 @@ lists exactly what a run contains. (The generated companion `fields.md` is refre
 
 ## Roots
 
+`--source auto` is the default of `odcatalog.py` and `odpoint.py`. It asks the sources in the order
+`ecmwf`, `google`, `aws` and uses the first that has a run: `ecmwf` is skipped when data.ecmwf.int
+answers HTTP 401 or 403 (access refused), is unreachable or has no run; a refusal met while
+downloading moves on to the next source too. With `--date`, a source must hold the first and the last
+requested step. The latest run is looked up
+on each source separately, since a mirror may lag. The output names the source and why, in the text
+line `source: …` and the JSON fields `source` and `source_reason`. A named source is used as it is:
+`--source ecmwf` never falls back and stops with a BLOCKED report (exit 4) when refused.
+
 | `--source` | URL | Notes |
 |---|---|---|
-| `ecmwf` (default) | https://data.ecmwf.int/forecasts | about 3–4 days retained; 750 simultaneous connections |
-| `aws` | https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com | archive starts 2023-01-18, anonymous |
-| `google` | https://storage.googleapis.com/ecmwf-open-data | mirror |
+| `auto` (default) | the three below, in this order | falls back from `ecmwf` as described above |
+| `ecmwf` | https://data.ecmwf.int/forecasts | about 3–4 days retained; 750 simultaneous connections |
+| `google` | https://storage.googleapis.com/ecmwf-open-data | ECMWF's own bucket; same files |
+| `aws` | https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com | ECMWF's own bucket; archive starts 2023-01-18, anonymous; may answer `503 Slow Down` |
 | azure | https://ai4edataeuwest.blob.core.windows.net/ecmwf | needs a Planetary Computer SAS token; not supported by the stdlib script |
 
 ## Path
