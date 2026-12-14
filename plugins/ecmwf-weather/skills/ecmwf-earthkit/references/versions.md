@@ -19,8 +19,8 @@ Only earthkit components with version ≥ 1.0 may be used (see SKILL.md). Regene
 | `earthkit-hydro` | 1.4.0 | yes |  |
 | `earthkit-regrid` | 0.5.1 | no | use earthkit-geo |
 | `earthkit-time` | 0.1.8 | exception | Emerging — allowed exception, pin exactly |
-| `earthkit-climate` | 0.4.0 | no |  |
-| `earthkit-workflows` | 0.19.1 | no |  |
+| `earthkit-climate` | 0.4.1 | no |  |
+| `earthkit-workflows` | 0.20.0 | no |  |
 | `thermofeel` | 2.3.0 | n/a | client library — the ≥ 1.0 rule applies to earthkit components only |
 | `ecmwf-opendata` | 0.3.35 | n/a | client library — the ≥ 1.0 rule applies to earthkit components only |
 | `polytope-client` | 0.7.10 | n/a | client library — the ≥ 1.0 rule applies to earthkit components only |
