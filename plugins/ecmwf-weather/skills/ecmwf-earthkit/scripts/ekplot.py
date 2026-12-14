@@ -80,6 +80,46 @@ def blocked(b: dict, as_json: bool = False, code: int = 4) -> int:
     return code
 
 
+class FigureNotSaved(OSError):
+    """The figure file is missing or empty after the plotting library said it saved it."""
+
+
+def figure_path(path: str) -> str:
+    """The figure's file name: a name without an extension (`chart`, `chart.`) becomes
+    `chart.png`, so the format is the same on every Matplotlib backend; any other name is kept."""
+    import os
+
+    if os.path.splitext(path)[1][1:]:
+        return path
+    return f"{path.rstrip('.')}.png"
+
+
+def save_figure(fig, path: str) -> str:
+    """Save an earthkit-plots figure as `figure_path(path)`, check the file is on disk and not
+    empty, and return its path.
+
+    `Figure.save` returns without a check, so a figure that was not written would otherwise
+    end as "saved" with exit status 0. Every command saves through this function."""
+    from pathlib import Path
+
+    path = figure_path(path)
+    fig.save(path)
+    target = Path(path)
+    if target.is_file() and target.stat().st_size > 0:
+        return path
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        plots = f"earthkit-plots {version('earthkit-plots')}"
+    except PackageNotFoundError:
+        plots = "earthkit-plots (version unknown)"
+    state = "is empty" if target.is_file() else "does not exist"
+    raise FigureNotSaved(
+        f"{plots} returned from saving the figure, but {path} {state}. Check that the folder "
+        "still exists and the disk has room, then run the command again."
+    )
+
+
 def attribution_text(year: int | None = None) -> str:
     return f"Data: © {year or datetime.now(timezone.utc).year} ECMWF, CC BY 4.0"
 
@@ -298,7 +338,7 @@ def plot_meteogram(point: dict, output: str):
         f"{gp.get('lat')}, {gp.get('lon')}"
     )
     fig.attribution(attribution_for(point))
-    fig.save(output)
+    save_figure(fig, output)
     return fig.fig
 
 
@@ -338,7 +378,7 @@ def plot_map(
         with open(obs) as fh:
             attribution += f"; stations: {overlay_stations(fig, json.load(fh))}"
     fig.attribution(attribution)
-    fig.save(output)
+    save_figure(fig, output)
 
 
 def overlay_stations(fig, obs: dict) -> str:
@@ -426,6 +466,7 @@ def plot_ens_stats(
 ) -> list[str]:
     import earthkit.plots as ekp
 
+    output = figure_path(output)  # so `chart` gives chart_mean.png, not chart_mean
     stats = parse_stats(stats_spec)
     fields, n, long_name = ensemble_stats(path, param, stats, step)
     # A spread is a difference: K and °C are the same size, so label it in the input units.
@@ -456,16 +497,14 @@ def plot_ens_stats(
             draw(fig.add_map(0, i, domain=domain), name, fields[name])
         fig.title(title)
         fig.attribution(attribution_text())
-        fig.save(output)
-        return [output]
+        return [save_figure(fig, output)]
     files = []
     for name, target in stat_outputs(output, [n for n, _ in stats]).items():
         fig = ekp.Figure(rows=1, columns=1, figsize=(8, 6))
         draw(fig.add_map(0, 0, domain=domain), name, fields[name])
         fig.title(f"{title} — {STAT_NAMES.get(name, name)}")
         fig.attribution(attribution_text())
-        fig.save(target)
-        files.append(target)
+        files.append(save_figure(fig, target))
     return files
 
 
@@ -747,7 +786,7 @@ def plot_index(
     year = datetime.now(timezone.utc).year
     r["attribution"] = f"Data: © {year} ECMWF" if r["has_fdir"] else attribution_text(year)
     fig.attribution(f"{r['attribution']}; index: thermofeel")
-    fig.save(output)
+    save_figure(fig, output)
     return r
 
 
@@ -829,7 +868,7 @@ def main(argv=None) -> int:
         return 2
     if result is not None:
         print(
-            f"saved {a.output} ({result['long_name']}, T+{result['step']}h, "
+            f"saved {figure_path(a.output)} ({result['long_name']}, T+{result['step']}h, "
             f"{result['note']}; {result['attribution']})"
         )
         return 0
@@ -849,7 +888,7 @@ def main(argv=None) -> int:
     if a.cmd == "meteogram":
         with open(a.json_path) as fh:
             label = attribution_for(json.load(fh))
-    print(f"saved {a.output} ({label})")
+    print(f"saved {figure_path(a.output)} ({label})")
     return 0
 
 

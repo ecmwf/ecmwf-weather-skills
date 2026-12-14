@@ -284,6 +284,160 @@ def test_ens_stats_percentile_and_panel(tmp_path):
     assert (tmp_path / "all.png").read_bytes()[:4] == b"\x89PNG"
 
 
+# --- a figure that was "saved" but is not on disk is an error -----------------------------------
+
+
+class _SilentFigure:
+    """Stands in for an earthkit-plots figure whose save returns without writing."""
+
+    def save(self, path):
+        pass
+
+
+class _EmptyFileFigure:
+    def save(self, path):
+        open(path, "wb").close()
+
+
+class _WritingFigure:
+    def save(self, path):
+        with open(path, "wb") as fh:
+            fh.write(b"\x89PNG data")
+
+
+def test_save_figure_fails_when_the_file_is_missing(tmp_path):
+    m = load_script("ecmwf-earthkit", "ekplot")
+    target = tmp_path / "gone.png"
+    with pytest.raises(OSError, match=r"gone\.png") as err:
+        m.save_figure(_SilentFigure(), str(target))
+    assert "earthkit-plots" in str(err.value)
+
+
+def test_save_figure_fails_when_the_file_is_empty(tmp_path):
+    m = load_script("ecmwf-earthkit", "ekplot")
+    with pytest.raises(OSError, match=r"empty\.png"):
+        m.save_figure(_EmptyFileFigure(), str(tmp_path / "empty.png"))
+
+
+def test_save_figure_accepts_a_written_file(tmp_path):
+    m = load_script("ecmwf-earthkit", "ekplot")
+    m.save_figure(_WritingFigure(), str(tmp_path / "ok.png"))
+    assert (tmp_path / "ok.png").read_bytes()[:4] == b"\x89PNG"
+
+
+class _RecordingFigure:
+    """Writes the file it is asked for and remembers its name."""
+
+    def save(self, path):
+        self.path = path
+        with open(path, "wb") as fh:
+            fh.write(b"\x89PNG data")
+
+
+@pytest.mark.parametrize(
+    ("given", "saved"),
+    [
+        ("chart", "chart.png"),
+        ("chart.", "chart.png"),
+        ("chart.png", "chart.png"),
+        ("chart.jpg", "chart.jpg"),
+        ("chart.v2", "chart.v2"),
+    ],
+)
+def test_a_name_without_an_extension_is_saved_as_png(tmp_path, given, saved):
+    m = load_script("ecmwf-earthkit", "ekplot")
+    fig = _RecordingFigure()
+    assert m.save_figure(fig, str(tmp_path / given)) == str(tmp_path / saved)
+    assert fig.path == str(tmp_path / saved)  # the plotting library gets the final name
+    assert (tmp_path / saved).read_bytes()[:4] == b"\x89PNG"
+
+
+def test_a_missing_figure_is_named_with_its_png_extension(tmp_path):
+    m = load_script("ecmwf-earthkit", "ekplot")
+    with pytest.raises(OSError, match=r"chart\.png"):
+        m.save_figure(_SilentFigure(), str(tmp_path / "chart"))
+
+
+COMFORT = FIXTURES / "ifs-od-comfort-5deg-20261009-00z.grib2"
+
+
+def _ekplot_commands(tmp_path):
+    j = tmp_path / "p.json"
+    j.write_text(json.dumps(POINT_JSON))
+    out = str(tmp_path / "fig.png")
+    return {
+        "map": ["map", str(GRIB), "--param", "2t", "--step", "12", "-o", out],
+        "ens-stats": ["ens-stats", str(ENS), "--param", "2t", "-o", out],
+        "ens-stats-panel": ["ens-stats", str(ENS), "--param", "2t", "--panel", "-o", out],
+        "meteogram": ["meteogram", str(j), "-o", out],
+        "indices": ["indices", str(COMFORT), "--index", "heat-index", "-o", out],
+    }
+
+
+@pytest.fixture
+def figure_save_writes_nothing(monkeypatch):
+    """earthkit-plots' Figure.save returns without writing a file."""
+    import earthkit.plots as ekp
+    import matplotlib
+    import matplotlib.pyplot as plt
+
+    with matplotlib.rc_context():
+        monkeypatch.setattr(ekp.Figure, "save", lambda self, *args, **kwargs: None)
+        yield
+    plt.close("all")
+
+
+@pytest.mark.earthkit
+@pytest.mark.parametrize("command", ["map", "ens-stats", "ens-stats-panel", "meteogram", "indices"])
+def test_every_command_fails_when_the_figure_is_not_written(
+    command, tmp_path, capsys, figure_save_writes_nothing
+):
+    m = load_script("ecmwf-earthkit", "ekplot")
+    argv = _ekplot_commands(tmp_path)[command]
+    assert m.main(argv) == 2
+    captured = capsys.readouterr()
+    assert "saved" not in captured.out
+    assert ".png" in captured.err and "earthkit-plots" in captured.err
+    assert not list(tmp_path.glob("*.png"))
+
+
+@pytest.mark.earthkit
+@pytest.mark.parametrize("command", ["map", "ens-stats", "ens-stats-panel", "meteogram", "indices"])
+def test_output_without_a_suffix_is_saved_as_png_and_reported(command, tmp_path, capsys):
+    import matplotlib.pyplot as plt
+
+    m = load_script("ecmwf-earthkit", "ekplot")
+    argv = _ekplot_commands(tmp_path)[command]
+    argv[-1] = str(tmp_path / "chart")
+    assert m.main(argv) == 0
+    plt.close("all")
+    captured = capsys.readouterr()
+    expected = "chart_mean.png" if command == "ens-stats" else "chart.png"
+    assert (tmp_path / expected).read_bytes()[:4] == b"\x89PNG"
+    assert f"saved {tmp_path / expected}" in captured.out
+    assert "error" not in captured.err
+
+
+@pytest.mark.earthkit
+def test_output_without_a_suffix_is_png_on_every_backend(tmp_path):
+    j = tmp_path / "p.json"
+    j.write_text(json.dumps(POINT_JSON))
+    out = subprocess.run(
+        [
+            *("uv", "run", "--quiet", str(SCRIPTS / "ekplot.py"), "meteogram", str(j)),
+            *("-o", str(tmp_path / "chart")),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env={**strict_script_env(), "MPLBACKEND": "svg"},
+    )
+    assert out.returncode == 0, out.stderr
+    assert (tmp_path / "chart.png").read_bytes()[:4] == b"\x89PNG"
+    assert not (tmp_path / "chart.svg").exists()
+    assert f"saved {tmp_path / 'chart.png'}" in out.stdout
+
+
 def test_ens_stats_output_names():
     m = load_script("ecmwf-earthkit", "ekplot")
     assert m.stat_outputs("ens.png", ["mean", "std"]) == {

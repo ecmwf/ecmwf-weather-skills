@@ -96,6 +96,11 @@ The four workflows now only read the repository.
   for `options`, "NOT validated" for `request`) instead of "could not be reached", and an
   unknown dataset is named. `make check-endpoints` now probes a catalogue data route, so a
   removed API fails the check.
+- `ecmwf-earthkit`: `ekplot.py` checks that the figure file exists and is not empty after saving
+  it. Before, a figure that was not on disk still ended with "saved …" and exit status 0. Every
+  command (`map`, `ens-stats`, `meteogram`, `indices`) now stops with exit status 2 and an error
+  that names the file and the earthkit-plots version. A name without an extension (`-o chart`)
+  now always gets `.png`, on every Matplotlib backend, and the `saved …` line shows that name.
 
 ## [0.9.0] - 2026-11-08
 
