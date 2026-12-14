@@ -401,8 +401,9 @@ def _no_run_barrier(source: str, tried: str | None = None) -> dict:
             "why": "data.ecmwf.int, the Google mirror and the AWS mirror were all asked"
             + (f" ({tried})." if tried else "."),
             "user_steps": [
-                "1. Check the network can reach the mirrors, https://storage.googleapis.com/"
-                "ecmwf-open-data/ and https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/ "
+                "1. Check the network can reach the mirrors, "
+                "https://storage.googleapis.com/ecmwf-open-data/ and "
+                "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/ "
                 "(proxies and firewalls often block them).",
                 "2. A run appears ~6-8 h after its base time: for an older run pass --date "
                 "and --time.",

@@ -81,3 +81,11 @@ def test_service_endpoints_are_left_to_check_endpoints():
 def test_no_skill_url_is_a_service_endpoint():
     urls = check_links.collect(ROOT / "plugins" / "ecmwf-weather" / "skills")
     assert not set(urls) & set(check_links.SERVICE_ENDPOINTS)
+
+
+def test_a_mirror_address_split_across_string_literals_is_not_a_bare_host():
+    # A URL cut between two adjacent string literals reaches the checker as its bare host, which
+    # answers 400 although the text users see is right: keep each address in one literal.
+    urls = set(check_links.collect(ROOT / "plugins" / "ecmwf-weather" / "skills"))
+    assert "https://storage.googleapis.com/" not in urls
+    assert "https://storage.googleapis.com/ecmwf-open-data/" in urls
