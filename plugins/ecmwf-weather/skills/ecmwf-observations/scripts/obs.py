@@ -1047,6 +1047,7 @@ def barrier_for_error(message: str) -> dict | None:
 
 
 def _interrupt(signum, frame):
+    signal.signal(signum, signal.SIG_IGN)  # a repeated signal must not interrupt the cleanup
     raise KeyboardInterrupt(f"signal {signum}")
 
 
@@ -1071,6 +1072,9 @@ def _webapi_jobs_cancelled_on_interrupt():
     try:
         yield
     except BaseException:
+        # `uv run` forwards a SIGTERM to its script, so a stop often arrives twice: the second
+        # must not cut the deletion short.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         for c in conns:
             c.cleanup()  # DELETE the job; the client swallows errors here
         raise

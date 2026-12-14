@@ -117,6 +117,10 @@ The four workflows now only read the repository.
   command (`map`, `ens-stats`, `meteogram`, `indices`) now stops with exit status 2 and an error
   that names the file and the earthkit-plots version. A name without an extension (`-o chart`)
   now always gets `.png`, on every Matplotlib backend, and the `saved …` line shows that name.
+- `obs.py` and `mars.py`: stopping a retrieval deletes its queued MARS Web API job even when a
+  second SIGTERM arrives during the deletion (`uv run` forwards SIGTERM to the script, so it
+  often arrives twice); a repeated SIGTERM is ignored while the job is deleted, and Ctrl-C still
+  interrupts.
 
 ## [0.9.0] - 2026-11-08
 

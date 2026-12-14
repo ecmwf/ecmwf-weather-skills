@@ -164,7 +164,9 @@ remove the workaround from the skills.
   latency, with first-guess/analysis departures and QC), BUFR reports with `--raw` (~2 days).
   MARS restricts reports (TYPE=OB) and feedback less than 24 h old; accounts without those
   rights get a BLOCKED report with the Computing Representative route. Keep test retrievals to
-  one station and one or two days; cancel a job stuck for more than 10 min.
+  one station and one or two days; cancel a job stuck for more than 10 min (the live tests wait
+  longer, as the Web API queue can hold a request for tens of minutes, and on a timeout send
+  SIGTERM so the script deletes its job).
 - **earthkit first — in scripts and in what skills tell agents to write.** Processing,
   statistics, meteorological quantities and plots use earthkit components (≥ 1.0; earthkit-time
   0.1.x is the one exception, pinned exactly, for run/hindcast dates) — never hand-written

@@ -12,14 +12,16 @@ import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from conftest import SKILLS, load_script
+from conftest import SKILLS, load_script, run_with_graceful_timeout
 
 obs = load_script("ecmwf-observations", "obs")
 SCRIPT = SKILLS / "ecmwf-observations" / "scripts" / "obs.py"
 needs_mars = pytest.mark.skipif(
     obs.credentials() is None, reason="no ECMWF Web API key (~/.ecmwfapirc) on this machine"
 )
-MARS_TIMEOUT_S = 900  # Web API queue plus the server-side scan of a day of reports
+# Guards against a hang, not a slow service: the Web API queue alone can hold a request for tens
+# of minutes before the server-side scan of a day of reports (under a minute) starts.
+MARS_TIMEOUT_S = 2700
 
 
 @pytest.mark.live
@@ -50,11 +52,9 @@ def test_live_latest_metar_is_labelled():
 
 
 def _uv(*args):
-    return subprocess.run(
-        ["uv", "run", "--quiet", str(SCRIPT), *args],
-        capture_output=True,
-        text=True,
-        timeout=MARS_TIMEOUT_S,
+    # on timeout obs.py gets SIGTERM and deletes its Web API job instead of leaving it queued
+    return run_with_graceful_timeout(
+        ["uv", "run", "--quiet", str(SCRIPT), *args], timeout=MARS_TIMEOUT_S, text=True
     )
 
 

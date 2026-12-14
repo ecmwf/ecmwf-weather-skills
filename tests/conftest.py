@@ -7,8 +7,11 @@ import fnmatch
 import importlib.util
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -39,6 +42,85 @@ def strict_script_env() -> dict[str, str]:
     rule = "error::DeprecationWarning:__main__"
     env["PYTHONWARNINGS"] = f"{env['PYTHONWARNINGS']},{rule}" if env.get("PYTHONWARNINGS") else rule
     return env
+
+
+_POLL_S = 0.1  # how often a stopping group is checked; also how long each pipe drain waits
+_KILL_REAP_S = 5  # how long to wait for SIGKILLed processes to disappear
+
+
+def _group_exists(pgid: int) -> bool:
+    """Some process of the group is left (a zombie counts until its parent reaps it)."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # members exist, but none of ours
+        return True
+    return True
+
+
+def _stop_process_group(proc: subprocess.Popen, grace: float):
+    """SIGTERM the process group of `proc` and wait until `grace` seconds have passed or the whole
+    group is gone, whichever comes first; then SIGKILL what is left. Returns the captured
+    (stdout, stderr).
+
+    The wait is on the group, not on the pipes: a descendant that closed its streams and ignores
+    SIGTERM ends the output but not the group. The pipes are drained meanwhile, so a cleanup that
+    prints a lot cannot block on a full pipe. `proc` is reaped first (a zombie leader would keep
+    the group visible)."""
+    pgid = proc.pid  # the group leader: the process started with start_new_session
+    captured = None
+
+    def wait_until_gone(seconds: float) -> bool:
+        nonlocal captured
+        end = time.monotonic() + seconds
+        while True:
+            if captured is None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    captured = proc.communicate(timeout=_POLL_S)
+            else:
+                time.sleep(_POLL_S)
+            if captured is not None and not _group_exists(pgid):
+                return True
+            if time.monotonic() >= end:
+                return False
+
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pgid, signal.SIGTERM)
+    if not wait_until_gone(grace):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pgid, signal.SIGKILL)
+        wait_until_gone(_KILL_REAP_S)
+    return captured if captured is not None else proc.communicate()
+
+
+def run_with_graceful_timeout(cmd, timeout: float, grace: float = 60, **kwargs):
+    """`subprocess.run(cmd, capture_output=True, timeout=timeout)` that stops a timed-out command
+    like Ctrl-C would instead of SIGKILLing only its first process.
+
+    `subprocess.run` kills just the child it started. For `uv run script.py` that is `uv`, so the
+    script's SIGTERM handler never runs (obs.py and mars.py delete their queued Web API job in
+    it) and the script can outlive the test. Here the command runs in its own process group; on
+    timeout the whole group gets SIGTERM, has `grace` seconds to finish its cleanup (a wrapper
+    such as `uv run` forwards the signal too, so a script may get it twice and must ignore the
+    repeat while it cleans up), and is then SIGKILLed. Raises `subprocess.TimeoutExpired` carrying
+    the output captured so far. The same cleanup runs if the test is interrupted. `kwargs` go to
+    `subprocess.Popen` (`text=True`, `env`, `cwd`, …); stdout and stderr are always captured."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        **kwargs,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException as exc:
+        stdout, stderr = _stop_process_group(proc, grace)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr) from None
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 # The user's home, read before any test replaces HOME.

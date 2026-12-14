@@ -312,6 +312,46 @@ def test_interrupted_retrieval_deletes_the_server_job(monkeypatch, tmp_path):
     assert Connection.__init__.__name__ == "__init__"
 
 
+def test_second_sigterm_during_cleanup_does_not_interrupt_it(monkeypatch, tmp_path):
+    # `uv run` forwards the SIGTERM it gets to the script, so the script is signalled twice:
+    # the second one must not cut the job deletion short.
+    import os
+    import signal
+    import types
+
+    deleted = []
+
+    class Connection:
+        def __init__(self, *a, **k):
+            self.location = f"https://api.ecmwf.int/v1/services/mars/requests/obs{len(deleted)}"
+
+        def cleanup(self):
+            os.kill(os.getpid(), signal.SIGTERM)  # the repeated stop signal, mid-cleanup
+            deleted.append(self.location)
+
+    class Service:
+        def __init__(self, *a, **k):
+            pass
+
+        def execute(self, req, target):
+            Connection()
+            Connection()
+            raise KeyboardInterrupt
+
+    api = types.ModuleType("ecmwfapi.api")
+    api.Connection = Connection
+    pkg = types.ModuleType("ecmwfapi")
+    pkg.api = api
+    pkg.ECMWFService = Service
+    monkeypatch.setitem(sys.modules, "ecmwfapi", pkg)
+    monkeypatch.setitem(sys.modules, "ecmwfapi.api", api)
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(KeyboardInterrupt):
+        obs.mars_retrieve({"class": "od"}, tmp_path / "x.odb")
+    assert len(deleted) == 2
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
 # --- CLI ------------------------------------------------------------------------------------------
 
 

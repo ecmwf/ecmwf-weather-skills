@@ -533,11 +533,58 @@ def test_interrupted_retrieve_deletes_the_server_job(monkeypatch, tmp_path):
     assert Connection.__init__.__name__ == "__init__"  # patch removed afterwards
 
 
+def test_second_sigterm_during_cleanup_does_not_interrupt_it(monkeypatch, tmp_path):
+    # `uv run` forwards the SIGTERM it gets to the script, so the script is signalled twice:
+    # the second one must not cut the job deletion short.
+    import os
+    import signal
+    import types
+
+    deleted = []
+
+    class Connection:
+        def __init__(self, *a, **k):
+            self.location = f"https://api.ecmwf.int/v1/services/mars/requests/r{len(deleted)}"
+
+        def cleanup(self):
+            os.kill(os.getpid(), signal.SIGTERM)  # the repeated stop signal, mid-cleanup
+            deleted.append(self.location)
+
+    api = types.ModuleType("ecmwfapi.api")
+    api.Connection = Connection
+    pkg = types.ModuleType("ecmwfapi")
+    pkg.api = api
+
+    def from_source(name, req):
+        Connection()
+        Connection()
+        raise KeyboardInterrupt
+
+    ekd = types.ModuleType("earthkit.data")
+    ekd.from_source = from_source
+    ek = types.ModuleType("earthkit")
+    ek.data = ekd
+    monkeypatch.setitem(sys.modules, "ecmwfapi", pkg)
+    monkeypatch.setitem(sys.modules, "ecmwfapi.api", api)
+    monkeypatch.setitem(sys.modules, "earthkit", ek)
+    monkeypatch.setitem(sys.modules, "earthkit.data", ekd)
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(KeyboardInterrupt):
+        mars.retrieve(CERRA, str(tmp_path / "x.grib"))
+    assert len(deleted) == 2
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
 def test_sigterm_becomes_an_interrupt():
     import signal
 
-    with pytest.raises(KeyboardInterrupt):
-        mars._interrupt(signal.SIGTERM, None)
+    before = signal.getsignal(signal.SIGTERM)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            mars._interrupt(signal.SIGTERM, None)
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN  # a repeat is ignored
+    finally:
+        signal.signal(signal.SIGTERM, before)
 
 
 # --- malformed credentials, key prompt, MARS rights probe -----------------------------------------
